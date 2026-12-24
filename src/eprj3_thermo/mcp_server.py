@@ -1,0 +1,182 @@
+"""Lightweight stdio MCP Server for eprj3-thermo (compatible with mcp 1.x and 2.x).
+
+Exposes 4 deterministic tools:
+  1. parse_board_physics
+  2. solve_electro_thermal_emi
+  3. plan_and_writeback_vias
+  4. get_default_sim_config
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from eprj3_thermo.optimizer import evaluate_before_after, plan_thermal_vias
+from eprj3_thermo.parser import load_board_physics
+from eprj3_thermo.report import generate_html_report, generate_markdown_report
+from eprj3_thermo.solver import get_default_sim_config as _default_sim_config
+from eprj3_thermo.solver import run_coupled_simulation
+from eprj3_thermo.writeback import writeback_thermal_vias
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServerClass  # mcp >= 2.0
+    _MCP_MAJOR = 2
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as _MCPServerClass  # mcp 1.x
+    _MCP_MAJOR = 1
+
+
+def create_mcp_server() -> Any:
+    """Create and configure the eprj3-thermo MCP server instance."""
+    mcp = _MCPServerClass("eprj3-thermo")
+
+    @mcp.tool()
+    def get_default_sim_config() -> dict[str, Any]:
+        """Return default 2.5D electro-thermal and Biot-Savart simulation parameters & assumptions."""
+        return _default_sim_config()
+
+    @mcp.tool()
+    def parse_board_physics(input_path: str, output_json: str | None = None) -> dict[str, Any]:
+        """Parse an EasyEDA Pro (.eprj3/.epcb2/.epro2) project into the decoupled board_physics contract."""
+        bp = load_board_physics(input_path)
+        if output_json:
+            out = Path(output_json)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(bp, indent=2, ensure_ascii=False), encoding="utf-8")
+        return {
+            "schema_version": bp.get("schema_version"),
+            "source_name": bp.get("source_name"),
+            "bbox_mm": bp["board"]["bbox_mm"],
+            "copper_layers": bp["copper_layers"],
+            "nets": bp["nets"],
+            "parse_stats": bp.get("parse_stats", {}),
+            "saved_json": bool(output_json),
+        }
+
+    @mcp.tool()
+    def solve_electro_thermal_emi(
+        input_path: str,
+        sim_config: dict[str, Any] | None = None,
+        output_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Run coupled 2.5D FVM DC IR-Drop, steady-state thermal, Biot-Savart near-field, and EMI split-plane check."""
+        bp = load_board_physics(input_path)
+        res = run_coupled_simulation(bp, sim_config)
+        artifacts: list[str] = []
+        if output_dir:
+            out = Path(output_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "summary.json").write_text(
+                json.dumps(res.summary, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            generate_html_report(bp, res, output_path=out / "thermal_emi_report.html")
+            (out / "report.md").write_text(generate_markdown_report(res), encoding="utf-8")
+            artifacts = ["summary.json", "thermal_emi_report.html", "report.md"]
+        return {"summary": res.summary, "artifacts": artifacts}
+
+    @mcp.tool()
+    def plan_and_writeback_vias(
+        input_path: str,
+        sim_config: dict[str, Any] | None = None,
+        target_net: str | None = None,
+        t_threshold_c: float = 80.0,
+        pitch_mm: float = 1.2,
+        clearance_mm: float = 0.25,
+        max_vias: int = 36,
+        execute_writeback: bool = False,
+        output_copy_dir: str | None = None,
+        cli_bin: str | None = None,
+        verify_reopen: bool = True,
+        allow_existing_copy: bool = False,
+        report_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Plan obstacle-avoiding thermal vias, optionally write back via lceda-pro CLI, and evaluate Before vs After delta-T."""
+        bp = load_board_physics(input_path)
+        before = run_coupled_simulation(bp, sim_config)
+        plan = plan_thermal_vias(
+            bp,
+            before,
+            target_net=target_net,
+            t_threshold_c=t_threshold_c,
+            pitch_mm=pitch_mm,
+            clearance_mm=clearance_mm,
+            max_vias=max_vias,
+        )
+
+        wb_result: dict[str, Any] | None = None
+        if execute_writeback and plan["planned_count"] > 0:
+            if not output_copy_dir:
+                raise ValueError("output_copy_dir is required when execute_writeback=True")
+            wb_result = writeback_thermal_vias(
+                source_project=input_path,
+                output_dir=output_copy_dir,
+                planned_vias=plan["planned_vias"],
+                cli_bin=cli_bin,
+                verify_reopen=verify_reopen,
+                allow_existing_copy=allow_existing_copy,
+            )
+            bp_after = load_board_physics(output_copy_dir)
+            after = run_coupled_simulation(bp_after, sim_config)
+            eval_res = {
+                "before": before,
+                "after": after,
+                "comparison": {
+                    "vias_added": wb_result["created_count"],
+                    "T_top_before_c": before.summary["thermal"]["T_top_max_c"],
+                    "T_top_after_c": after.summary["thermal"]["T_top_max_c"],
+                    "delta_T_top_c": round(
+                        after.summary["thermal"]["T_top_max_c"] - before.summary["thermal"]["T_top_max_c"], 2
+                    ),
+                    "T_bot_before_c": before.summary["thermal"]["T_bot_max_c"],
+                    "T_bot_after_c": after.summary["thermal"]["T_bot_max_c"],
+                    "delta_T_bot_c": round(
+                        after.summary["thermal"]["T_bot_max_c"] - before.summary["thermal"]["T_bot_max_c"], 2
+                    ),
+                },
+            }
+        else:
+            eval_res = evaluate_before_after(bp, sim_config or {}, plan, before_result=before)
+
+        artifacts: list[str] = []
+        if report_dir:
+            out = Path(report_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            generate_html_report(
+                bp,
+                eval_res["before"],
+                after=eval_res["after"],
+                plan=plan,
+                writeback_result=wb_result,
+                output_path=out / "thermal_emi_report.html",
+            )
+            (out / "report.md").write_text(
+                generate_markdown_report(
+                    eval_res["before"],
+                    after=eval_res["after"],
+                    plan=plan,
+                    writeback_result=wb_result,
+                ),
+                encoding="utf-8",
+            )
+            artifacts = ["thermal_emi_report.html", "report.md"]
+
+        return {
+            "plan": plan,
+            "comparison": eval_res["comparison"],
+            "writeback": wb_result,
+            "artifacts": artifacts,
+        }
+
+    return mcp
+
+
+def run_stdio_server() -> None:
+    """Run the MCP server over stdio."""
+    server = create_mcp_server()
+    server.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    run_stdio_server()
