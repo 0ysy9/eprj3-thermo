@@ -1,0 +1,420 @@
+"""All-layer EDT obstacle-avoiding thermal via array planner with Aluminum MCPCB safety guard.
+
+Uses `scipy.ndimage.distance_transform_edt` across ALL copper layers' foreign-net masks,
+keepout regions, NPTH holes, and board edges, followed by exact vector-level clearance
+double-checking, guaranteeing zero foreign-net short circuits.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+from scipy.ndimage import distance_transform_edt
+
+from eprj3_thermo.parser import rasterize_foreign_net_mask, rasterize_net_mask
+from eprj3_thermo.solver import CoupledSimulationResult, run_coupled_simulation
+
+
+def _point_to_segment_dist_mm(
+    px: float, py: float, x0: float, y0: float, x1: float, y1: float
+) -> float:
+    vx, vy = x1 - x0, y1 - y0
+    l2 = vx * vx + vy * vy
+    if l2 < 1e-12:
+        return math.hypot(px - x0, py - y0)
+    t = max(0.0, min(1.0, ((px - x0) * vx + (py - y0) * vy) / l2))
+    return math.hypot(px - (x0 + t * vx), py - (y0 + t * vy))
+
+
+def _vector_foreign_clearance_ok(
+    vx: float,
+    vy: float,
+    board_data: dict[str, Any],
+    target_net: str,
+    via_radius_mm: float,
+    clearance_mm: float,
+) -> bool:
+    """Exact vector-level safety double-check against all foreign-net tracks, pads, and vias."""
+    req = via_radius_mm + clearance_mm
+
+    for trk in board_data.get("tracks", []):
+        if trk.get("net") == target_net:
+            continue
+        hw = 0.5 * float(trk.get("width_mm", 0.0))
+        pts = trk["points_mm"]
+        for k in range(len(pts) - 1):
+            d = _point_to_segment_dist_mm(vx, vy, pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1])
+            if d < req + hw - 1e-6:
+                return False
+
+    for via in board_data.get("vias", []):
+        if via.get("net") == target_net:
+            continue
+        vr = 0.5 * float(via.get("via_diameter_mm", 0.6))
+        if math.hypot(vx - via["center_mm"][0], vy - via["center_mm"][1]) < req + vr - 1e-6:
+            return False
+
+    for pad in board_data.get("pads", []):
+        if pad.get("net") == target_net:
+            continue
+        poly = pad.get("polygon_mm") or []
+        if len(poly) >= 3:
+            pts = np.asarray(poly, dtype=np.float64)
+            # Bounding box quick reject
+            if (
+                vx < pts[:, 0].min() - req
+                or vx > pts[:, 0].max() + req
+                or vy < pts[:, 1].min() - req
+                or vy > pts[:, 1].max() + req
+            ):
+                continue
+            # Check edge distances + point-in-polygon
+            inside = False
+            n = len(poly)
+            for i in range(n):
+                x0, y0 = poly[i]
+                x1, y1 = poly[(i + 1) % n]
+                if _point_to_segment_dist_mm(vx, vy, x0, y0, x1, y1) < req - 1e-6:
+                    return False
+                if (y0 > vy) != (y1 > vy):
+                    x_int = x0 + (vy - y0) * (x1 - x0) / (y1 - y0)
+                    if vx < x_int:
+                        inside = not inside
+            if inside:
+                return False
+        else:
+            cx, cy = pad["center_mm"]
+            if math.hypot(vx - cx, vy - cy) < req + 0.5:
+                return False
+
+    for hole in board_data.get("npth_holes", []):
+        hx, hy = hole["center_mm"]
+        hr = 0.5 * float(hole.get("diameter_mm", 0.0))
+        if math.hypot(vx - hx, vy - hy) < req + hr - 1e-6:
+            return False
+
+    return True
+
+
+def _detect_hotspot_net(
+    board_data: dict[str, Any],
+    sim_result: CoupledSimulationResult,
+) -> str | None:
+    """Identify the copper net covering the top-layer thermal hotspot."""
+    grid = sim_result.grid
+    hy, hx = np.unravel_index(int(np.nanargmax(sim_result.T_grid[0])), (grid.ny, grid.nx))
+    best_net = None
+    best_score = -1.0
+    for net in board_data.get("nets", []):
+        nmask, _ = rasterize_net_mask(board_data, grid, net, supercover=False)
+        if nmask[0, hy, hx]:
+            # Prefer net that also has bottom copper or larger total copper near hotspot
+            score = float(nmask[0, hy, hx]) + (2.0 if grid.n_layers > 1 and nmask[-1, hy, hx] else 0.0)
+            score += 0.0001 * float(nmask[0].sum())
+            if score > best_score:
+                best_score = score
+                best_net = net
+    if best_net is not None:
+        return best_net
+    # Fallback: prefer first configured power net or GND
+    if sim_result.config.get("power_nets"):
+        return str(sim_result.config["power_nets"][0]["net"])
+    if "GND" in board_data.get("nets", []):
+        return "GND"
+    return board_data["nets"][0] if board_data.get("nets") else None
+
+
+def plan_thermal_vias(
+    board_data: dict[str, Any],
+    sim_result: CoupledSimulationResult,
+    target_net: str | None = None,
+    t_threshold_c: float = 80.0,
+    pitch_mm: float = 1.2,
+    hole_diameter_mm: float = 0.30,
+    via_diameter_mm: float = 0.60,
+    clearance_mm: float = 0.25,
+    board_edge_margin_mm: float = 0.80,
+    max_vias: int = 36,
+    hotspot_radius_mm: float | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Plan an obstacle-avoiding same-net thermal via array around over-temperature copper."""
+    substrate = str(sim_result.config.get("substrate", "fr4")).lower()
+    if substrate == "aluminum_mcpcb":
+        return {
+            "status": "skipped_mcpcb",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "foreign_net_conflicts": 0,
+            "message": (
+                "单面铝基板（aluminum_mcpcb）禁止自动打导通散热穿孔，以防击穿绝缘层导致对铝基短路。"
+                "建议优化方向：增大顶层发热点铺铜面积、升级 2oz 铜厚、选用更高导热系数绝缘介质或改善铝基背面导热贴合。"
+            ),
+            "recommendations": [
+                "增大发热器件焊盘及相邻同网铜皮面积以降低热扩散热阻",
+                "将顶层铜厚由 1oz 提升至 2oz（降低焦耳热与横向热阻）",
+                "选用 2.0-3.0 W/(m*K) 高导热绝缘介质并在背面加装导热硅脂与散热器",
+            ],
+        }
+
+    grid = sim_result.grid
+    if grid.n_layers < 2:
+        return {
+            "status": "skipped_single_layer",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "foreign_net_conflicts": 0,
+            "message": "单层 FR-4 板无底层散热铜面，跳过散热过孔规划。",
+        }
+
+    T_top = sim_result.T_grid[0]
+    t_max = float(np.nanmax(T_top))
+    if not force and t_max < t_threshold_c:
+        return {
+            "status": "below_threshold",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "foreign_net_conflicts": 0,
+            "message": f"顶层峰值温度 {t_max:.2f} °C 低于设定阈值 {t_threshold_c:.2f} °C，无需追加散热过孔。",
+        }
+
+    if target_net is None:
+        target_net = _detect_hotspot_net(board_data, sim_result)
+    if not target_net:
+        return {
+            "status": "skipped_no_net",
+            "substrate": substrate,
+            "target_net": None,
+            "planned_vias": [],
+            "planned_count": 0,
+            "foreign_net_conflicts": 0,
+            "message": "未能在热点铜区识别有效网络，跳过散热过孔规划。",
+        }
+
+    # 1. Target-net copper mask & all-layer foreign-net obstacle mask
+    target_mask, _ = rasterize_net_mask(board_data, grid, target_net, supercover=False)
+    foreign_3d = rasterize_foreign_net_mask(board_data, grid, target_net)
+    foreign_2d = np.any(foreign_3d, axis=0) | grid.keepout_via_mask
+
+    # 2. Euclidean Distance Transform (EDT) for all-layer foreign clearance & board edge clearance
+    # Conservative raster safety margin adds 0.5 * grid_mm
+    via_r = 0.5 * via_diameter_mm
+    req_foreign_mm = via_r + clearance_mm + 0.5 * grid.grid_mm
+    req_edge_mm = via_r + board_edge_margin_mm
+
+    if np.any(foreign_2d):
+        dist_foreign_mm = distance_transform_edt(~foreign_2d) * grid.grid_mm
+    else:
+        dist_foreign_mm = np.full((grid.ny, grid.nx), 1e6, dtype=np.float64)
+    dist_edge_mm = distance_transform_edt(grid.board_mask) * grid.grid_mm
+
+    # Hotspot region on Top layer: cells above threshold (or top-20% temp rise if force=True)
+    if force and t_max < t_threshold_c:
+        t_amb = float(sim_result.config.get("t_amb_c", 25.0))
+        eff_thresh = t_amb + 0.70 * (t_max - t_amb)
+    else:
+        eff_thresh = t_threshold_c
+
+    hot_mask = grid.board_mask & np.isfinite(T_top) & (T_top >= eff_thresh)
+    if hotspot_radius_mm is not None:
+        hy_pk, hx_pk = np.unravel_index(int(np.nanargmax(T_top)), (grid.ny, grid.nx))
+        cx_pk, cy_pk = float(grid.xs_mm[hx_pk]), float(grid.ys_mm[hy_pk])
+        r2 = (grid.xs_mm[None, :] - cx_pk) ** 2 + (grid.ys_mm[:, None] - cy_pk) ** 2
+        hot_mask &= r2 <= hotspot_radius_mm * hotspot_radius_mm
+
+    # Require target_net copper on Top layer (and not conflicting with foreign net on ANY layer)
+    candidate_copper = hot_mask & target_mask[0]
+    safe_mask = (
+        candidate_copper
+        & (dist_foreign_mm >= req_foreign_mm)
+        & (dist_edge_mm >= req_edge_mm)
+        & (~foreign_2d)
+    )
+
+    hot_copper_cells = int(candidate_copper.sum())
+    blocked_cells = int((candidate_copper & (~safe_mask)).sum())
+
+    if not np.any(safe_mask):
+        return {
+            "status": "skipped_no_safe_space",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "hotspot_copper_cells": hot_copper_cells,
+            "blocked_by_obstacles_cells": blocked_cells,
+            "foreign_net_conflicts": 0,
+            "message": (
+                f"热点网络 {target_net} 区域（{hot_copper_cells} 网格）下方/邻近全部被异网铜皮、"
+                f"禁布区或板边安全间距（{clearance_mm:.2f} mm）占满，无法安全打孔，已安全跳过并报警。"
+            ),
+        }
+
+    # Existing via coordinates (avoid overlapping already-drilled vias)
+    existing_xy = [
+        (float(v["center_mm"][0]), float(v["center_mm"][1]))
+        for v in board_data.get("vias", [])
+    ]
+
+    # 3. Generate regular pitch lattice anchored at hotspot peak + fallback scan of safe cells
+    ys_s, xs_s = np.nonzero(safe_mask)
+    peak_local = int(np.argmax(T_top[ys_s, xs_s]))
+    anchor_x = float(grid.xs_mm[xs_s[peak_local]])
+    anchor_y = float(grid.ys_mm[ys_s[peak_local]])
+
+    xmin_s, xmax_s = float(grid.xs_mm[xs_s].min()), float(grid.xs_mm[xs_s].max())
+    ymin_s, ymax_s = float(grid.ys_mm[ys_s].min()), float(grid.ys_mm[ys_s].max())
+
+    kx_lo = int(math.floor((xmin_s - anchor_x) / pitch_mm))
+    kx_hi = int(math.ceil((xmax_s - anchor_x) / pitch_mm))
+    ky_lo = int(math.floor((ymin_s - anchor_y) / pitch_mm))
+    ky_hi = int(math.ceil((ymax_s - anchor_y) / pitch_mm))
+
+    lattice_cands: list[tuple[float, float, float]] = []
+    for kx in range(kx_lo, kx_hi + 1):
+        cx = anchor_x + kx * pitch_mm
+        ix = int(round((cx - float(grid.xs_mm[0])) / grid.grid_mm))
+        if not (0 <= ix < grid.nx):
+            continue
+        for ky in range(ky_lo, ky_hi + 1):
+            cy = anchor_y + ky * pitch_mm
+            iy = int(round((cy - float(grid.ys_mm[0])) / grid.grid_mm))
+            if not (0 <= iy < grid.ny):
+                continue
+            if safe_mask[iy, ix]:
+                lattice_cands.append((float(T_top[iy, ix]), cx, cy))
+
+    lattice_cands.sort(key=lambda item: item[0], reverse=True)
+
+    # Also append highest-T safe grid cells as fallback in case lattice misses tight pockets
+    safe_cells_sorted = sorted(
+        [(float(T_top[iy, ix]), float(grid.xs_mm[ix]), float(grid.ys_mm[iy])) for iy, ix in zip(ys_s.tolist(), xs_s.tolist())],
+        key=lambda item: item[0],
+        reverse=True,
+    )
+
+    planned: list[dict[str, Any]] = []
+    placed_xy: list[tuple[float, float]] = []
+    min_spacing = pitch_mm * 0.92
+    all_copper_ids = [int(c["layer_id"]) for c in board_data["copper_layers"]]
+
+    for cand_list in (lattice_cands, safe_cells_sorted):
+        for temp_c, vx, vy in cand_list:
+            if len(planned) >= max_vias:
+                break
+            if any(math.hypot(vx - ox, vy - oy) < min_spacing for ox, oy in placed_xy):
+                continue
+            if any(math.hypot(vx - ex, vy - ey) < min_spacing * 0.9 for ex, ey in existing_xy):
+                continue
+            if not _vector_foreign_clearance_ok(vx, vy, board_data, target_net, via_r, clearance_mm):
+                continue
+            placed_xy.append((vx, vy))
+            planned.append(
+                {
+                    "net": target_net,
+                    "center_mm": [round(vx, 4), round(vy, 4)],
+                    "hole_diameter_mm": round(hole_diameter_mm, 4),
+                    "via_diameter_mm": round(via_diameter_mm, 4),
+                    "via_type": "NORMAL",
+                    "layers": all_copper_ids,
+                    "local_temp_before_c": round(temp_c, 2),
+                }
+            )
+
+    if not planned:
+        return {
+            "status": "skipped_no_safe_space",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "hotspot_copper_cells": hot_copper_cells,
+            "blocked_by_obstacles_cells": blocked_cells,
+            "foreign_net_conflicts": 0,
+            "message": (
+                f"矢量级全层安全间距复核后，网络 {target_net} 热点区无可放置散热过孔的安全点位，已安全跳过。"
+            ),
+        }
+
+    # Final safety audit across every planned via
+    conflicts = sum(
+        1
+        for v in planned
+        if not _vector_foreign_clearance_ok(
+            v["center_mm"][0], v["center_mm"][1], board_data, target_net, via_r, clearance_mm
+        )
+    )
+
+    return {
+        "status": "planned",
+        "substrate": substrate,
+        "target_net": target_net,
+        "pitch_mm": pitch_mm,
+        "hole_diameter_mm": hole_diameter_mm,
+        "via_diameter_mm": via_diameter_mm,
+        "clearance_mm": clearance_mm,
+        "planned_vias": planned,
+        "planned_count": len(planned),
+        "hotspot_copper_cells": hot_copper_cells,
+        "blocked_by_obstacles_cells": blocked_cells,
+        "foreign_net_conflicts": conflicts,
+        "message": (
+            f"在网络 {target_net} 热点区规划了 {len(planned)} 颗同网散热过孔"
+            f"（孔径 {hole_diameter_mm:.2f} mm / 外径 {via_diameter_mm:.2f} mm / 间距 {pitch_mm:.2f} mm），"
+            f"全层异网冲突数 = {conflicts}。"
+        ),
+    }
+
+
+def evaluate_before_after(
+    board_data: dict[str, Any],
+    sim_config: dict[str, Any],
+    plan: dict[str, Any],
+    before_result: CoupledSimulationResult | None = None,
+) -> dict[str, Any]:
+    """Re-run coupled thermal simulation with planned vias and compute exact Before vs After delta-T."""
+    if before_result is None:
+        before_result = run_coupled_simulation(board_data, sim_config)
+    planned_vias = plan.get("planned_vias") or []
+    if not planned_vias:
+        return {
+            "before": before_result,
+            "after": before_result,
+            "comparison": {
+                "vias_added": 0,
+                "T_top_before_c": before_result.summary["thermal"]["T_top_max_c"],
+                "T_top_after_c": before_result.summary["thermal"]["T_top_max_c"],
+                "delta_T_top_c": 0.0,
+                "T_bot_before_c": before_result.summary["thermal"]["T_bot_max_c"],
+                "T_bot_after_c": before_result.summary["thermal"]["T_bot_max_c"],
+                "delta_T_bot_c": 0.0,
+            },
+        }
+
+    after_result = run_coupled_simulation(board_data, sim_config, extra_vias=planned_vias)
+    t_top_b = before_result.summary["thermal"]["T_top_max_c"]
+    t_top_a = after_result.summary["thermal"]["T_top_max_c"]
+    t_bot_b = before_result.summary["thermal"]["T_bot_max_c"]
+    t_bot_a = after_result.summary["thermal"]["T_bot_max_c"]
+
+    return {
+        "before": before_result,
+        "after": after_result,
+        "comparison": {
+            "vias_added": len(planned_vias),
+            "T_top_before_c": t_top_b,
+            "T_top_after_c": t_top_a,
+            "delta_T_top_c": round(t_top_a - t_top_b, 2),
+            "T_bot_before_c": t_bot_b,
+            "T_bot_after_c": t_bot_a,
+            "delta_T_bot_c": round(t_bot_a - t_bot_b, 2),
+        },
+    }
