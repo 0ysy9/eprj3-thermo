@@ -1,0 +1,172 @@
+# eprj3-thermo
+
+> 面向嘉立创 EDA 专业版（`.eprj3` / `.epro2` / `.epcb2`）的 **2.5D 稀疏矩阵有限体积（FVM）电—热耦合求解 + 准静态近场磁通密度（Biot–Savart）分布 + 全层避障散热过孔 CLI 幂等回写闭环工具**。
+
+**参赛赛道**：工具生态赛道 · `#嘉立创EDA AI生态热身赛`
+
+![Case 1 多物理场仿真与优化预览](docs/images/case1_multiphysics_preview.png)
+
+---
+
+## 核心定位与差异化
+
+相比仅做 1D IPC-2152 公式查表或只读静态检查的工具，`eprj3-thermo` 完整打通「**离线的全板 2.5D 物理场求解 → 准静态近场磁分布与 EMI 跨分割诊断 → 全层异网避障散热过孔规划 → 独立副本 CLI 幂等回写 → 降温和闭环复算 → 零依赖交互式 HTML 报告**」工程闭环：
+
+| 对比维度 | 传统 1D IPC-2152 速算工具 | `eprj3-thermo`（本项目） |
+| :--- | :--- | :--- |
+| 求解维度与算法 | 1D 单段走线经验公式查表 | **2.5D 稀疏矩阵 FVM 求解**（`scipy.sparse.linalg.spsolve`），考虑实际铜皮形状、层间介质、过孔导热柱与邻近热耦合 |
+| 直流压降与窄颈识别 | 仅估算单根线阻 | 求解 $\nabla \cdot (\sigma \nabla V) = I$，输出全网电势分布、电流矢量 $\mathbf{J}(x,y)$、窄颈峰值电流密度（$\text{A/mm}^2$）与焦耳热源耦合 |
+| 近场磁与 EMI 检查 | 无近场磁通密度分布 | 基于 $\mathbf{J}(x,y)$ 向量化套用 **Biot–Savart 定律**输出板面上方高度 $z$ 的 3D 磁场与 $|\mathbf{B}|$（$\mu\text{T}$），叠加 50% 热环路包络与跨参考平面分割检查 |
+| 基材适配与安全防呆 | 通常仅针对标准 FR-4 | 同时支持 **FR-4 双层/多层板** 与 **单面铝基板（`aluminum_mcpcb`）**；识别铝基板时自动禁止打穿孔防对铝基短路，并给出铺铜/铜厚/介质建议 |
+| 过孔优化与写回闭环 | 只读报告或简单地孔缝合 | 基于全层异网欧氏距离场（EDT）+ 矢量级双重安全间距复核规划同网散热过孔；支持 `lceda-pro` CLI 独立副本两轮 ECO 幂等替换与 **Before / After $\Delta T$ 闭环复算** |
+| 交互式可视化与 Agent 接入 | 文本/静态表格 | 单文件零 CDN 依赖交互式 HTML5 Canvas 报告（支持优化前/后滑块对比、`file://` 直接打开）+ 轻量 stdio MCP Server |
+
+> **物理建模口径与免责声明**：`eprj3-thermo` 定位为 **2.5D 快速近似电—热—准静态近场磁求解器**，基于稳态均匀自然对流与各向同性等效材料假设，适用于 PCB 布局早期迭代、热/载流瓶颈定位与散热过孔方案对比；**不宣称取代三维 CFD 气流仿真或 GHz 全波电磁仿真，也不宣称实物热像仪或近场探头实测**。
+
+---
+
+## 双层解耦架构
+
+1. **离线解析层（`eprj3_thermo.parser`）**：纯 Python + NumPy 离线解析 `.eprj3` / `.epcb2` / `.epro2`（遵循 V3 日志文档最大 `ticket` 最终一致性），提取板框、`LAYER_PHYS` 物理层叠、`LINE` / `ARC`、`PAD`（含底层封装局部 Y 镜像与无封装器件回退）、存活 `POUR` / `POURED`（自动滤除孤立 `POURED` 并处理 10 mil 像素缩放及描边）、`FILL` / `TEARDROP`、`REGION` 禁布区与 `VIA`（含盲埋孔起止层），输出标准解耦契约 `board_physics.json`；针对大电流网络提供**单网独立超覆盖栅格化（Supercover 4-连通保证）**。
+2. **2.5D 物理场求解层（`eprj3_thermo.solver`）**：纯 NumPy / SciPy 稀疏求解器，吃 `board_physics.json` + `sim_config.json`：
+   - **DC IR-Drop**：求解跨层铜皮与镀铜过孔壁的电流分布与焦耳热（能量守恒 $P_{\text{Joule}} = I \cdot V$）。
+   - **2.5D 稳态热场**：叠加器件功耗与焦耳热，支持 `fr4` 与 `aluminum_mcpcb`，能量守恒相对误差 $< 10^{-11}$。
+   - **解耦准静态 Biot–Savart 近场磁**：电流求解网格与磁场观测网格独立配置（如电流 `0.25 mm`、磁观测 `0.50 mm`），兼顾精度与速度。
+   - **EMI 跨参考平面分割检查**：自动识别走线跨越相邻参考平面缝隙的坐标与缝长。
+3. **避障规划与 CLI 幂等回写层（`optimizer` + `writeback`）**：
+   - 使用 `scipy.ndimage.distance_transform_edt` 对全层异网铜皮、禁布区、非金属化孔与板边计算安全距离，并做矢量级二次复核，确保零异网短路；空间不足时安全跳过并告警。
+   - CLI 回写强制操作独立副本目录，单会话批量写入并维护 `.eprj3-thermo-vias.json` 清单，实现多轮 ECO 改版「删旧建新」无重复叠加，并可重开新会话核验且确保残留活动会话为 `0`。
+4. **单文件交互式 HTML 报告与 MCP Server（`report` + `cli` + `mcp_server`）**：
+   - `thermal_emi_report.html` 零外部 CDN，支持 `顶层温度场`、`底层温度场`、`DC 压降与电流密度`、`近场磁通密度 |B|` 视图切换及 **优化前 / 优化后对比滑块**。
+   - stdio MCP Server 同时兼容 `mcp 1.x` 与 `mcp 2.x`，暴露 4 个确定性工具。
+
+---
+
+## 显式边界条件与默认材料假设
+
+所有求解均在报告与 `summary.json` 中显式记录完整参数，支持通过 `sim_config.json` 覆写：
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| 环境温度 $T_{\text{amb}}$ | `25.0 °C` | 静止空气环境 |
+| 顶/底表面自然对流+线性辐射 $h_{\text{top}} / h_{\text{bot}}$ | `12.0 / 8.0 W/(m²·K)` | 典型水平 PCB 自然对流近似 |
+| 铜电导率 $\sigma_{\text{Cu}}$ / 导热率 $k_{\text{Cu}}$ | `5.8×10⁷ S/m` / `385 W/(m·K)` | 退火铜（20 °C）；默认铜厚取层叠或 `1 oz = 35 μm` |
+| FR-4 等效导热率 $k_{xy} / k_z$ | `0.35 / 0.30 W/(m·K)` | 标准 FR-4 玻纤基板（典型厚 `1.6 mm`） |
+| 铝基板（`aluminum_mcpcb`）介质 / 铝基 | `0.10 mm, 1.5 W/(m·K)` / `1.5 mm, 167 W/(m·K)` | 单面铝基板导热绝缘层 + 5052/6061 铝基 |
+| 过孔孔壁镀铜厚度 | `25 μm` | 标准 PTH 过孔壁镀铜厚度 |
+| 近场磁观测高度 $z$ | `2.0 mm` | 位于顶层铜面上方 $z$ 处 |
+
+---
+
+## 实测验收数据汇总
+
+以下全部数据均由本仓库自动化测试与实际求解脚本实测得到：
+
+### 1. 解析解自动校准回归（直导线 $I=5.0\text{ A}, L=200\text{ mm}, 1\text{ oz}$ 铜）
+- **DC 压降**：计算值 `982.7586 mV` vs 理论值 `982.7586 mV`（相对误差 `2.38×10⁻⁹%`），焦耳热 `4.91379 W` 精确等于 $I \cdot V$。
+- **Biot–Savart 磁通密度**：
+  - $z = 2.0\text{ mm}$：数值 $|\mathbf{B}| = 499.9000\ \mu\text{T}$（$B_y = -499.9000\ \mu\text{T}$，符合右手定则），对无限长公式 $B_\infty = \frac{\mu_0 I}{2\pi z} = 500.0000\ \mu\text{T}$ 误差 **`0.020%`**，对有限长解析解误差 **`0.000%`**。
+  - $z = 5.0\text{ mm}$：数值 $|\mathbf{B}| = 199.7505\ \mu\text{T}$，对 $B_\infty = 200.0000\ \mu\text{T}$ 误差 **`0.125%`**，对有限长解析解误差 **`0.000%`**。
+
+### 2. 三大验收案例实测汇总
+
+| 验收案例 | 配置 / 网格 | 实测核心指标 | 求解耗时 | 验收结论 |
+| :--- | :--- | :--- | ---: | :--- |
+| **案例 1：自建 MIT 双层功率基准板** (`power_stage_2l.eprj3`，`50×40 mm`，`2.0 W` MOSFET + `5.0 A` 含 `1.0 mm` 窄颈 + 底层 `GATE_DRV` 异网 + 参考面分割) | `FR-4 1oz` 基线 (`0.50 mm` / `0.25 mm`) | 顶层峰值 **`194.01 °C`** / **`192.09 °C`**；压降 `47.06` / `46.23 mV`；窄颈峰值 `142.9` / `151.0 A/mm²`；$z=2\text{ mm}$ $|\mathbf{B}|_{\max} = 485.79$ / `480.34 μT`；检出 `SENSE_SIG` 跨分割 `3.0 mm` | `167 ms` / `1.68 s`（磁观测 `108` / `467 ms`） | **PASS**（`format validate` 0 错误 0 警告） |
+| 案例 1 闭环优化 | `FR-4 1oz` + 25 颗 EDT 避障过孔 (`0.50 mm` / `0.25 mm`) | 顶层峰值降至 **`155.83 °C`** / **`154.77 °C`**（**$\Delta T = -38.18^\circ\text{C}$ / $-37.32^\circ\text{C}$**）；全层异网冲突 **`0`**（严格避开底层 `GATE_DRV`） | `~170 ms` / `~1.6 s` | **PASS** |
+| 案例 1 铝基板对照 | `aluminum_mcpcb 1oz` (`0.50 mm` / `0.25 mm`) | 顶层峰值 **`84.74 °C`** / **`84.63 °C`**（较 FR-4 基线降 **`-109.27 °C`** / **`-107.46 °C`**）；自动触发 `skipped_mcpcb` 禁止穿孔并输出散热建议 | `~200 ms` / `~1.6 s` | **PASS** |
+| **案例 2：真实 4 层开源板 `CH32H417`** (`33.38×33.38 mm`，1,086 直线、201 弧、250 过孔、376 焊盘，含 `TP1` 回退) | `3V3` `1.5 A` + `U1` `1.5 W` (`0.50 mm` / `0.25 mm`) | Supercover 保证 `0.50 mm` 跨层连通 **16/16 焊盘**；压降 `62.90` / `113.85 mV`；$|\mathbf{B}|_{\max} = 169.54$ / `188.05 μT`；4 层峰值温度 **`136.72 °C`** / **`144.06 °C`**（能量守恒误差 `< 1.3×10⁻¹²`） | `442 ms` / `4.39 s`（磁观测 `14.7` / `57.9 ms`） | **PASS**（离线 `derived` 快照可免网复现） |
+| **案例 3：官方 `eprj3-example` 两轮 ECO 幂等回写 + 异网占满防呆** | 离线防呆 + `JLCEDA Pro 4.1.140` CLI 实机两轮回写 | 异网占满场景安全返回 `skipped_no_safe_space`（0 冲突）；第 1 轮写入 `4` 孔、第 2 轮改间距删旧 `4` 建新 `6` 孔（磁盘/重开均精确匹配 `6/6`，无重复叠加），残留活动会话 **`0`** | 约 `56 s` / 轮（含重开核验） | **PASS** |
+
+---
+
+## 快速开始
+
+### 1. 环境安装（Python ≥ 3.10）
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+### 2. 纯离线一键复现（无需联网、无需 `lceda-pro`）
+
+```bash
+# 运行全部离线自动化验收测试（解析校准 + 案例 1/2/3A/3B + HTML 报告 + stdio MCP 握手）
+pytest -v
+
+# 案例 1：FR-4 基准板一键闭环求解 + 避障过孔规划 + 交互式 HTML/Markdown 报告
+eprj3-thermo run fixtures/power_stage_2l/power_stage_2l.eprj3 \
+  --config fixtures/power_stage_2l/sim_config_fr4.json \
+  --threshold 100 \
+  --out-dir out/case1_fr4
+
+# 案例 1：切换单面铝基板对比（自动拦截打孔并输出建议）
+eprj3-thermo run fixtures/power_stage_2l/power_stage_2l.eprj3 \
+  --config fixtures/power_stage_2l/sim_config_mcpcb.json \
+  --out-dir out/case1_mcpcb
+
+# 案例 2：真实 4 层板 CH32H417 纯离线派生快照联算
+eprj3-thermo run fixtures/derived/ch32h417_board_physics.json \
+  --config fixtures/derived/ch32h417_sim_config.json \
+  --out-dir out/case2_ch32h417
+```
+
+生成完成后，直接用浏览器以 `file://` 打开 `out/case1_fr4/thermal_emi_report.html` 即可交互查看温度场、压降/电流密度、近场 $|\mathbf{B}|$ 与 **优化前 / 优化后对比滑块**。
+
+### 3. 可选：拉取外部开源原始工程并执行 CLI 实机回写复现
+
+为严格尊重第三方开源工程许可证（`CH32H417` 为 GPL-3.0），本仓库不打包原始外部源文件，仅附带离线派生几何契约 `fixtures/derived/`。如需从上游固定 Commit 拉取原始工程（含 SHA-256 校验）并测试本机 `lceda-pro` CLI 两轮 ECO 回写：
+
+```bash
+# 按需拉取并校验外部示例（eprj3-example 与 ch32h417）
+python3 scripts/fetch_fixtures.py all
+
+# 执行含两轮 ECO 幂等回写与重开核验的完整 CLI 集成测试（需已安装 JLCEDA Pro >= 4.1.79）
+EPRJ3_THERMO_RUN_CLI_TESTS=1 pytest -v tests/test_case3_writeback.py
+
+# 或直接通过命令行将规划的散热过孔回写到独立副本并自动闭环复算
+eprj3-thermo run fixtures/power_stage_2l/power_stage_2l.eprj3 \
+  --config fixtures/power_stage_2l/sim_config_fr4.json \
+  --threshold 100 \
+  --writeback-dir out/power_stage_2l_with_vias \
+  --out-dir out/case1_closed_loop
+```
+
+> 可通过 `--cli` 参数或环境变量 `LCEDA_CLI_BIN` 指定 `lceda-pro` / `easyeda-pro` 可执行文件路径。
+
+---
+
+## MCP Server 配置（stdio，兼容 `mcp 1.x / 2.x`）
+
+启动服务：
+
+```bash
+eprj3-thermo mcp
+```
+
+在支持 MCP 的 AI 客户端配置中加入：
+
+```json
+{
+  "mcpServers": {
+    "eprj3-thermo": {
+      "command": "eprj3-thermo",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+暴露的 4 个确定性工具：
+1. `parse_board_physics`：离线解析 `.eprj3` / `.epcb2` / `.epro2` 输出解耦契约 `board_physics.json`。
+2. `solve_electro_thermal_emi`：运行 2.5D DC IR-Drop、稳态热场、Biot–Savart 近场磁与 EMI 跨分割检查，可选输出 HTML/Markdown 报告。
+3. `plan_and_writeback_vias`：执行全层 EDT 避障散热过孔规划（铝基板自动拦截），支持可选 `lceda-pro` CLI 独立副本幂等回写与 Before/After 降温复算。
+4. `get_default_sim_config`：返回完整默认边界条件与材料配置模板。
+
+---
+
+## 许可证
+
+本项目源代码与自建 `fixtures/power_stage_2l/` 基准工程采用 [MIT License](LICENSE)。外部参考测试工程按需通过 `scripts/fetch_fixtures.py` 拉取并遵循其上游许可证。

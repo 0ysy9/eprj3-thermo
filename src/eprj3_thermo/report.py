@@ -81,7 +81,7 @@ def generate_markdown_report(
     lines = [
         f"# eprj3-thermo 2.5D 电—热—准静态近场磁物理场分析报告",
         "",
-        f"> **物理建模口徑与免责声明**：{bc['scope_disclaimer']}",
+        f"> **物理建模口径与免责声明**：{bc['scope_disclaimer']}",
         "",
         "## 1. 工程概览与边界条件",
         "",
