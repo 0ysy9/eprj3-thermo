@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eprj3-thermo"
+version = "0.1.0"
+description = "2.5D FVM electro-thermal & quasi-static Biot-Savart near-field solver with obstacle-avoiding thermal via writeback for EasyEDA Pro (.eprj3/.epro2/.epcb2)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.0"]
+dev = ["pytest>=8.0", "mcp>=1.0"]
+
+[project.scripts]
+eprj3-thermo = "eprj3_thermo.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

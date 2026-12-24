@@ -1,0 +1,19 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Local verification / temporary outputs
+poc/
+out/
+output/
+work*/
+*.tmp
+.DS_Store
+
+# Downloaded third-party fixtures (re-fetch via scripts/fetch_fixtures.py)
+fixtures/downloaded/
