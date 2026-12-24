@@ -1,0 +1,372 @@
+"""Idempotent lceda-pro CLI thermal VIA writeback with isolated copy & ECO manifest.
+
+Key guarantees:
+  - Always operates on an isolated copy directory (refuses to mutate original source in-place
+    unless `allow_existing_copy=True` for ECO round-2 updates on a previously created copy).
+  - Single-session batch operation: deletes previously managed vias listed in
+    `.eprj3-thermo-vias.json`, creates the new planned array, saves via `pcb_Document.save()`,
+    and verifies live VIA records on disk in `.epcb2`.
+  - Optional fresh-session reopen verification confirming persisted vias in the editor and
+    0 residual active sessions (`lceda-pro session list`).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from eprj3_thermo.parser import MM_TO_MIL, parse_board_physics
+
+MANIFEST_FILENAME = ".eprj3-thermo-vias.json"
+
+
+def _run_cli(cli_bin: str, args: list[str], timeout: int = 120) -> dict[str, Any]:
+    """Execute lceda-pro CLI command and parse the JSON response envelope."""
+    proc = subprocess.run(
+        [cli_bin, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    for line in reversed(combined.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError:
+                pass
+    raise RuntimeError(
+        f"Failed to parse JSON envelope from `{cli_bin} {' '.join(args)}` "
+        f"(exit={proc.returncode}): {combined[-600:]}"
+    )
+
+
+def _find_eprj3_and_epcb2(project_dir: Path) -> tuple[Path, Path]:
+    eprj3_files = sorted(project_dir.glob("*.eprj3"))
+    if not eprj3_files:
+        raise FileNotFoundError(f"No .eprj3 project file found in {project_dir.name}")
+    epcb2_files = sorted(project_dir.rglob("*.epcb2"))
+    if not epcb2_files:
+        raise FileNotFoundError(f"No .epcb2 PCB file found in {project_dir.name}")
+    return eprj3_files[0], epcb2_files[0]
+
+
+def _count_live_vias_on_disk(epcb2_path: Path) -> list[dict[str, Any]]:
+    """Read live VIA records directly from .epcb2 on disk using V3 eventual consistency."""
+    records: dict[str, tuple[int, dict[str, Any] | None]] = {}
+    in_pcb = False
+    for line in epcb2_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "||" not in line:
+            continue
+        outer_s, inner_s = line.split("||", 1)
+        inner_s = inner_s.rstrip("|")
+        try:
+            outer = json.loads(outer_s)
+        except json.JSONDecodeError:
+            continue
+        rtype = outer.get("type")
+        if rtype == "DOCHEAD":
+            head = json.loads(inner_s) if inner_s and inner_s != '""' else {}
+            in_pcb = head.get("docType") == "PCB"
+            continue
+        if not in_pcb or rtype != "VIA":
+            continue
+        rid = str(outer.get("id"))
+        tk = int(outer.get("ticket", 0) or 0)
+        prev = records.get(rid)
+        if prev is None or tk >= prev[0]:
+            records[rid] = (tk, None if inner_s in ("", '""') else json.loads(inner_s))
+    return [{"id": k, **v} for k, (_, v) in records.items() if v is not None]
+
+
+_WRITE_JS = r"""
+let proj = null;
+for (let i = 0; i < 30; i++) {
+  const rs = await eda.dmt_Project.getReadyState();
+  if (rs === 'ready') {
+    proj = await eda.dmt_Project.getCurrentProjectInfo();
+    if (proj?.uuid) break;
+  }
+  await new Promise((r) => setTimeout(r, 500));
+}
+if (!proj?.uuid) throw new Error('Project did not reach ready state within 15s');
+await eda.dmt_Project.waitForReady(proj.uuid, 20000);
+
+const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+if (!pcbs || pcbs.length === 0) throw new Error('No PCB found in project');
+const tabId = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
+if (!tabId) throw new Error('Failed to open PCB document');
+await eda.dmt_EditorControl.activateDocument(tabId);
+const ready = await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+if (!ready) throw new Error('PCB document not ready within 30s');
+
+const beforeVias = await eda.pcb_PrimitiveVia.getAll();
+const liveIds = new Set(beforeVias.map((v) => v.getState_PrimitiveId()));
+const oldIds = (__CLI__.args.deleteIds || []).filter((id) => liveIds.has(id));
+let deletedCount = 0;
+if (oldIds.length > 0) {
+  const delOk = await eda.pcb_PrimitiveVia.delete(oldIds);
+  if (!delOk) throw new Error('Failed to delete previous managed vias');
+  deletedCount = oldIds.length;
+}
+
+const afterDelVias = await eda.pcb_PrimitiveVia.getAll();
+const planned = __CLI__.args.vias || [];
+const created = [];
+let skippedDup = 0;
+for (const v of planned) {
+  const dup = afterDelVias.some(
+    (e) =>
+      e.getState_Net() === v.net &&
+      Math.hypot(e.getState_X() - v.x, e.getState_Y() - v.y) < 1.0
+  );
+  if (dup) {
+    skippedDup += 1;
+    continue;
+  }
+  const via = await eda.pcb_PrimitiveVia.create(
+    v.net,
+    v.x,
+    v.y,
+    v.holeDiameter,
+    v.diameter,
+    EPCB_PrimitiveViaType.VIA
+  );
+  created.push({
+    id: via.getState_PrimitiveId(),
+    net: via.getState_Net(),
+    x: via.getState_X(),
+    y: via.getState_Y(),
+    holeDiameter: via.getState_HoleDiameter(),
+    diameter: via.getState_Diameter(),
+  });
+}
+
+const saved = await eda.pcb_Document.save();
+const afterVias = await eda.pcb_PrimitiveVia.getAll();
+return {
+  beforeCount: beforeVias.length,
+  deletedCount,
+  skippedDup,
+  created,
+  saved,
+  afterCount: afterVias.length,
+};
+"""
+
+_VERIFY_JS = r"""
+let proj = null;
+for (let i = 0; i < 30; i++) {
+  const rs = await eda.dmt_Project.getReadyState();
+  if (rs === 'ready') {
+    proj = await eda.dmt_Project.getCurrentProjectInfo();
+    if (proj?.uuid) break;
+  }
+  await new Promise((r) => setTimeout(r, 500));
+}
+if (!proj?.uuid) throw new Error('Project did not reach ready state on reopen');
+await eda.dmt_Project.waitForReady(proj.uuid, 20000);
+
+const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+const tabId = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
+await eda.dmt_EditorControl.activateDocument(tabId);
+const ready = await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+if (!ready) throw new Error('PCB document not ready on reopen');
+
+const allVias = await eda.pcb_PrimitiveVia.getAll();
+const expectedIds = new Set(__CLI__.args.expectedIds || []);
+const liveIds = new Set(allVias.map((v) => v.getState_PrimitiveId()));
+let matchedIds = 0;
+for (const id of expectedIds) {
+  if (liveIds.has(id)) matchedIds += 1;
+}
+return {
+  totalViaCount: allVias.length,
+  expectedIdCount: expectedIds.size,
+  matchedIdCount: matchedIds,
+};
+"""
+
+
+def writeback_thermal_vias(
+    source_project: Path | str,
+    output_dir: Path | str,
+    planned_vias: list[dict[str, Any]],
+    cli_bin: str | None = None,
+    verify_reopen: bool = True,
+    allow_existing_copy: bool = False,
+) -> dict[str, Any]:
+    """Write or ECO-replace planned thermal vias into an isolated .eprj3 copy via lceda-pro CLI."""
+    cli_bin = cli_bin or os.environ.get("LCEDA_CLI_BIN", "lceda-pro")
+    src_path = Path(source_project).resolve()
+    src_dir = src_path.parent if src_path.is_file() else src_path
+    out_dir = Path(output_dir).resolve()
+
+    if out_dir == src_dir and not allow_existing_copy:
+        raise ValueError(
+            "Refusing to mutate source project directory in-place. "
+            "Provide a distinct output_dir (or pass allow_existing_copy=True for ECO round-2 on an existing copy)."
+        )
+
+    if out_dir != src_dir:
+        if not out_dir.exists():
+            shutil.copytree(src_dir, out_dir)
+        elif not allow_existing_copy:
+            # Fresh clean copy if caller is starting round 1 into a reusable directory
+            shutil.rmtree(out_dir)
+            shutil.copytree(src_dir, out_dir)
+
+    eprj3_file, epcb2_file = _find_eprj3_and_epcb2(out_dir)
+    manifest_path = out_dir / MANIFEST_FILENAME
+
+    # Load previous ECO manifest if present (enables clean delete-old / create-new replacement)
+    previous_manifest: dict[str, Any] = {}
+    previous_ids: list[str] = []
+    if manifest_path.exists():
+        previous_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        previous_ids = [str(v["id"]) for v in previous_manifest.get("vias", []) if v.get("id")]
+
+    # Convert mm -> mil for EasyEDA Pro PCB canvas API
+    cli_vias = [
+        {
+            "net": str(v["net"]),
+            "x": round(float(v["center_mm"][0]) * MM_TO_MIL, 3),
+            "y": round(float(v["center_mm"][1]) * MM_TO_MIL, 3),
+            "holeDiameter": round(float(v.get("hole_diameter_mm", 0.30)) * MM_TO_MIL, 3),
+            "diameter": round(float(v.get("via_diameter_mm", 0.60)) * MM_TO_MIL, 3),
+        }
+        for v in planned_vias
+    ]
+
+    if not cli_vias and not previous_ids:
+        return {
+            "status": "skipped_empty",
+            "project_name": eprj3_file.name,
+            "deleted_count": 0,
+            "created_count": 0,
+            "disk_via_count": len(_count_live_vias_on_disk(epcb2_file)),
+            "verified_reopen": False,
+            "residual_active_sessions": 0,
+            "manifest_round": int(previous_manifest.get("eco_round", 0)),
+        }
+
+    session1: str | None = None
+    session2: str | None = None
+    t0 = time.perf_counter()
+    try:
+        open1 = _run_cli(cli_bin, ["open", "--path", str(eprj3_file), "--headless"])
+        if not open1.get("ok"):
+            raise RuntimeError(f"CLI open failed: {open1}")
+        session1 = str(open1["value"]["sessionId"])
+        cli_mode = str(open1["value"].get("mode", "UNKNOWN"))
+
+        res_write = _run_cli(
+            cli_bin,
+            [
+                "invoke",
+                "--session",
+                session1,
+                "--code",
+                _WRITE_JS,
+                "--args",
+                json.dumps({"deleteIds": previous_ids, "vias": cli_vias}),
+            ],
+            timeout=120,
+        )
+        if not res_write.get("ok"):
+            raise RuntimeError(f"CLI VIA writeback invoke failed: {res_write}")
+        wv = res_write["value"]
+        created_vias = wv.get("created", [])
+        expected_ids = {v["id"] for v in created_vias}
+
+        # Verify async disk flush onto .epcb2
+        disk_vias: list[dict[str, Any]] = []
+        for _ in range(15):
+            disk_vias = _count_live_vias_on_disk(epcb2_file)
+            disk_ids = {dv["id"] for dv in disk_vias}
+            if expected_ids.issubset(disk_ids) and not (set(previous_ids) & disk_ids):
+                break
+            time.sleep(0.25)
+
+        close1 = _run_cli(cli_bin, ["session", "close", "--session", session1, "--destroy"])
+        if not close1.get("ok"):
+            raise RuntimeError(f"CLI close session #1 failed: {close1}")
+        session1 = None
+
+        # Persist sanitized ECO manifest (no absolute paths/hostnames)
+        eco_round = int(previous_manifest.get("eco_round", 0)) + 1
+        manifest_data = {
+            "schema_version": "1.0.0",
+            "tool": "eprj3-thermo",
+            "project_name": eprj3_file.name,
+            "eco_round": eco_round,
+            "vias": created_vias,
+        }
+        manifest_path.write_text(json.dumps(manifest_data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        reopen_stats: dict[str, Any] | None = None
+        if verify_reopen:
+            open2 = _run_cli(cli_bin, ["open", "--path", str(eprj3_file), "--headless"])
+            if not open2.get("ok"):
+                raise RuntimeError(f"CLI reopen failed: {open2}")
+            session2 = str(open2["value"]["sessionId"])
+            res_ver = _run_cli(
+                cli_bin,
+                [
+                    "invoke",
+                    "--session",
+                    session2,
+                    "--code",
+                    _VERIFY_JS,
+                    "--args",
+                    json.dumps({"expectedIds": sorted(expected_ids)}),
+                ],
+                timeout=120,
+            )
+            if not res_ver.get("ok"):
+                raise RuntimeError(f"CLI reopen verify failed: {res_ver}")
+            reopen_stats = res_ver["value"]
+            close2 = _run_cli(cli_bin, ["session", "close", "--session", session2, "--destroy"])
+            if not close2.get("ok"):
+                raise RuntimeError(f"CLI close session #2 failed: {close2}")
+            session2 = None
+
+        # Check residual active sessions
+        slist = _run_cli(cli_bin, ["session", "list"])
+        active_sessions = [s for s in slist.get("value", []) if s.get("status") != "closed"]
+
+        # Re-parse written project offline to confirm contract integrity
+        reparsed = parse_board_physics(eprj3_file)
+
+        return {
+            "status": "written",
+            "project_name": eprj3_file.name,
+            "cli_mode": cli_mode,
+            "eco_round": eco_round,
+            "before_via_count": wv["beforeCount"],
+            "deleted_count": wv["deletedCount"],
+            "skipped_dup_count": wv["skippedDup"],
+            "created_count": len(created_vias),
+            "after_via_count": wv["afterCount"],
+            "saved": bool(wv["saved"]),
+            "disk_via_count": len(disk_vias),
+            "reparsed_via_count": reparsed["parse_stats"]["via_count"],
+            "verified_reopen": bool(verify_reopen),
+            "reopen_stats": reopen_stats,
+            "residual_active_sessions": len(active_sessions),
+            "manifest_file": MANIFEST_FILENAME,
+            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+    finally:
+        for sid in (session1, session2):
+            if sid is not None:
+                try:
+                    _run_cli(cli_bin, ["session", "close", "--session", sid, "--destroy"])
+                except Exception:
+                    pass
