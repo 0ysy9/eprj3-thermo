@@ -1,0 +1,27 @@
+{
+  "substrate": "fr4",
+  "grid_mm": 0.5,
+  "b_field_grid_mm": 0.5,
+  "z_mm": 2.0,
+  "t_amb_c": 25.0,
+  "h_top": 12.0,
+  "h_bot": 8.0,
+  "emi_ref_net": "GND",
+  "heat_sources": [
+    {
+      "name": "U1_MCU",
+      "designator": "U1",
+      "power_w": 1.5,
+      "size_mm": [
+        7.0,
+        7.0
+      ]
+    }
+  ],
+  "power_nets": [
+    {
+      "net": "3V3",
+      "current_a": 1.5
+    }
+  ]
+}

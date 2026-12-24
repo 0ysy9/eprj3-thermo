@@ -1,0 +1,43 @@
+{
+  "substrate": "aluminum_mcpcb",
+  "copper_oz": 1.0,
+  "grid_mm": 0.5,
+  "b_field_grid_mm": 0.5,
+  "z_mm": 2.0,
+  "t_amb_c": 25.0,
+  "h_top": 12.0,
+  "h_bot": 8.0,
+  "emi_ref_net": "PWR_DRAIN",
+  "heat_sources": [
+    {
+      "name": "Q1_MOSFET",
+      "power_w": 2.0,
+      "region_mm": [
+        20.0,
+        16.0,
+        28.0,
+        24.0
+      ],
+      "layer_id": 1
+    }
+  ],
+  "power_nets": [
+    {
+      "net": "PWR_DRAIN",
+      "current_a": 5.0,
+      "layer_id": 1,
+      "source_region_mm": [
+        3.0,
+        18.0,
+        7.0,
+        22.0
+      ],
+      "sink_region_mm": [
+        43.0,
+        18.0,
+        47.0,
+        22.0
+      ]
+    }
+  ]
+}

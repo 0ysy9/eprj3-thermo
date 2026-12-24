@@ -1,0 +1,10 @@
+{
+  "title": "power_stage_2l",
+  "version": "3.0",
+  "editorVersion": "4.1.140",
+  "boards": {
+    "PCB1": {
+      "pcb": "pcb/PCB1.epcb2"
+    }
+  }
+}
