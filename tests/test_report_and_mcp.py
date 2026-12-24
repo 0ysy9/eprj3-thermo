@@ -1,0 +1,143 @@
+"""End-to-end tests for CLI, zero-CDN interactive HTML report, and live stdio MCP handshake."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from eprj3_thermo.cli import main as cli_main
+
+ROOT = Path(__file__).resolve().parent.parent
+CASE1 = ROOT / "fixtures" / "power_stage_2l"
+
+
+def test_cli_run_generates_zero_cdn_chinese_html_and_markdown(tmp_path: Path) -> None:
+    out_dir = tmp_path / "case1_out"
+    rc = cli_main(
+        [
+            "run",
+            str(CASE1 / "power_stage_2l.eprj3"),
+            "--config",
+            str(CASE1 / "sim_config_fr4.json"),
+            "--out-dir",
+            str(out_dir),
+            "--threshold",
+            "100",
+        ]
+    )
+    assert rc == 0
+    html_path = out_dir / "thermal_emi_report.html"
+    md_path = out_dir / "report.md"
+    sum_path = out_dir / "summary.json"
+    assert html_path.exists() and md_path.exists() and sum_path.exists()
+
+    html = html_path.read_text(encoding="utf-8")
+    # Zero external CDN links
+    assert "http://" not in html and "https://" not in html
+    # Simplified Chinese UI & Before/After slider & explicit scope disclaimer
+    assert "优化前 / 优化后对比滑块" in html
+    assert "顶层温度场" in html
+    assert "近场磁通密度" in html
+    assert "不替代三维 CFD" in html
+
+    md = md_path.read_text(encoding="utf-8")
+    assert "eprj3-thermo 2.5D 电—热—准静态近场磁物理场分析报告" in md
+    assert "DC IR-Drop" in md
+
+
+def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
+    """Spawn the real stdio MCP server, perform initialize + tools/list + tools/call."""
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "eprj3_thermo.mcp_server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def send(msg: dict) -> None:
+        proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+
+    def recv() -> dict:
+        line = proc.stdout.readline()
+        assert line, f"MCP server closed unexpectedly; stderr={proc.stderr.read() if proc.stderr else ''}"
+        return json.loads(line)
+
+    try:
+        # 1. Initialize handshake
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-client", "version": "0.1"},
+                },
+            }
+        )
+        init_resp = recv()
+        assert init_resp.get("id") == 1
+        assert "result" in init_resp
+        assert init_resp["result"]["serverInfo"]["name"] == "eprj3-thermo"
+
+        # Send initialized notification
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        # 2. List tools -> verify all 4 required deterministic tools exist
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        list_resp = recv()
+        tool_names = {t["name"] for t in list_resp["result"]["tools"]}
+        assert tool_names == {
+            "parse_board_physics",
+            "solve_electro_thermal_emi",
+            "plan_and_writeback_vias",
+            "get_default_sim_config",
+        }
+
+        # 3. Call get_default_sim_config
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "get_default_sim_config", "arguments": {}},
+            }
+        )
+        cfg_resp = recv()
+        assert cfg_resp.get("id") == 3
+        assert not cfg_resp["result"].get("isError", False)
+
+        # 4. Call solve_electro_thermal_emi on Case 1
+        sim_cfg = json.loads((CASE1 / "sim_config_fr4.json").read_text(encoding="utf-8"))
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "solve_electro_thermal_emi",
+                    "arguments": {
+                        "input_path": str(CASE1 / "power_stage_2l.eprj3"),
+                        "sim_config": sim_cfg,
+                        "output_dir": str(tmp_path / "mcp_out"),
+                    },
+                },
+            }
+        )
+        solve_resp = recv()
+        assert solve_resp.get("id") == 4
+        assert not solve_resp["result"].get("isError", False)
+        assert (tmp_path / "mcp_out" / "thermal_emi_report.html").exists()
+    finally:
+        proc.stdin.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()

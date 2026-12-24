@@ -1,0 +1,124 @@
+"""Case 3 Acceptance Test:
+  - 3A (offline): Hotspot completely blocked by foreign-net copper -> safe skip & warning (0 violations)
+  - 3B (offline): Source directory in-place mutation refusal guard
+  - 3C (optional live CLI): 2-round ECO idempotent writeback on official eprj3-example copy
+    (enabled only when EPRJ3_THERMO_RUN_CLI_TESTS=1; default offline pytest stays 100% CLI-free)
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+from pathlib import Path
+
+import pytest
+
+from eprj3_thermo.optimizer import plan_thermal_vias
+from eprj3_thermo.parser import load_board_physics
+from eprj3_thermo.solver import run_coupled_simulation
+from eprj3_thermo.writeback import MANIFEST_FILENAME, writeback_thermal_vias
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_case3a_obstacle_full_hotspot_safe_skip_offline() -> None:
+    """When hotspot copper is densely occupied by foreign-net tracks underneath, skip safely with 0 conflicts."""
+    bp = copy.deepcopy(load_board_physics(ROOT / "fixtures" / "derived" / "eprj3_example_board_physics.json"))
+
+    # Inject dense foreign-net (VCC) tracks covering the entire hotspot region [16..24, 9..15] mm on Bottom layer
+    for idx, y_mm in enumerate([8.5 + 0.6 * k for k in range(13)]):
+        bp["tracks"].append(
+            {
+                "id": f"block_vcc_{idx}",
+                "kind": "LINE",
+                "layer_id": 2,
+                "net": "VCC",
+                "width_mm": 0.45,
+                "points_mm": [[15.0, y_mm], [25.0, y_mm]],
+            }
+        )
+
+    sim_cfg = {
+        "substrate": "fr4",
+        "grid_mm": 0.5,
+        "b_field_grid_mm": 0.5,
+        "heat_sources": [
+            {"name": "HOT_U1", "power_w": 1.8, "region_mm": [18.0, 10.5, 22.0, 13.5], "layer_id": 1}
+        ],
+    }
+    res = run_coupled_simulation(bp, sim_cfg)
+    plan = plan_thermal_vias(
+        bp,
+        res,
+        target_net="GND",
+        t_threshold_c=80.0,
+        pitch_mm=1.2,
+        clearance_mm=0.25,
+        hotspot_radius_mm=2.5,
+    )
+    assert plan["status"] == "skipped_no_safe_space"
+    assert plan["planned_count"] == 0
+    assert plan["foreign_net_conflicts"] == 0
+    assert plan["blocked_by_obstacles_cells"] > 0
+
+
+def test_case3b_writeback_refuses_in_place_mutation() -> None:
+    src = ROOT / "fixtures" / "power_stage_2l"
+    with pytest.raises(ValueError, match="Refusing to mutate source project"):
+        writeback_thermal_vias(src, src, planned_vias=[], verify_reopen=False, allow_existing_copy=False)
+
+
+@pytest.mark.skipif(
+    os.environ.get("EPRJ3_THERMO_RUN_CLI_TESTS") != "1",
+    reason="Live lceda-pro CLI test disabled by default (set EPRJ3_THERMO_RUN_CLI_TESTS=1 to run)",
+)
+def test_case3c_cli_two_round_eco_idempotent_writeback(tmp_path: Path) -> None:
+    example_dir = Path(
+        os.environ.get(
+            "EPRJ3_THERMO_EXAMPLE_DIR",
+            str(ROOT / "fixtures" / "downloaded" / "eprj3-example"),
+        )
+    )
+    if not example_dir.exists():
+        pytest.skip("eprj3-example fixture not fetched; run scripts/fetch_fixtures.py eprj3-example")
+
+    copy_dir = tmp_path / "eprj3_example_eco"
+
+    # Round 1: write 4 GND thermal vias (1.5 mm pitch)
+    vias_r1 = [
+        {"net": "GND", "center_mm": [22.5, 11.5], "hole_diameter_mm": 0.30, "via_diameter_mm": 0.60},
+        {"net": "GND", "center_mm": [24.0, 11.5], "hole_diameter_mm": 0.30, "via_diameter_mm": 0.60},
+        {"net": "GND", "center_mm": [22.5, 13.0], "hole_diameter_mm": 0.30, "via_diameter_mm": 0.60},
+        {"net": "GND", "center_mm": [24.0, 13.0], "hole_diameter_mm": 0.30, "via_diameter_mm": 0.60},
+    ]
+    r1 = writeback_thermal_vias(example_dir, copy_dir, vias_r1, verify_reopen=True)
+    assert r1["status"] == "written"
+    assert r1["eco_round"] == 1
+    assert r1["created_count"] == 4
+    assert r1["disk_via_count"] == 4
+    assert r1["reparsed_via_count"] == 4
+    assert r1["reopen_stats"]["matchedIdCount"] == 4
+    assert r1["residual_active_sessions"] == 0
+    assert (copy_dir / MANIFEST_FILENAME).exists()
+
+    # Round 2 ECO revision: change pitch to 1.2 mm and expand to 6 vias -> must delete old 4 and create 6 (total=6, NO duplicates!)
+    vias_r2 = [
+        {"net": "GND", "center_mm": [22.2, 11.2], "hole_diameter_mm": 0.30, "via_diameter_mm": 0.60},
+        {"net": "GND", "center_mm": [23.4, 11.2], "hole_diameter_mm": 0.30, "via_diameter_mm": 0.60},
+        {"net": "GND", "center_mm": [24.6, 11.2], "hole_diameter_mm": 0.30, "via_diameter_mm": 0.60},
+        {"net": "GND", "center_mm": [22.2, 12.4], "hole_diameter_mm": 0.30, "via_diameter_mm": 0.60},
+        {"net": "GND", "center_mm": [23.4, 12.4], "hole_diameter_mm": 0.30, "via_diameter_mm": 0.60},
+        {"net": "GND", "center_mm": [24.6, 12.4], "hole_diameter_mm": 0.30, "via_diameter_mm": 0.60},
+    ]
+    r2 = writeback_thermal_vias(
+        copy_dir, copy_dir, vias_r2, verify_reopen=True, allow_existing_copy=True
+    )
+    assert r2["status"] == "written"
+    assert r2["eco_round"] == 2
+    assert r2["deleted_count"] == 4
+    assert r2["created_count"] == 6
+    assert r2["disk_via_count"] == 6
+    assert r2["reparsed_via_count"] == 6
+    assert r2["reopen_stats"]["totalViaCount"] == 6
+    assert r2["reopen_stats"]["matchedIdCount"] == 6
+    assert r2["residual_active_sessions"] == 0
