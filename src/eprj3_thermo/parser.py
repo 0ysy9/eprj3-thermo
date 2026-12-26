@@ -289,6 +289,76 @@ def _extract_blind_via_spans(
     return spans
 
 
+def _stitch_outline_segments(
+    live: dict[str, dict[str, Any]], tol_mm: float = 0.05
+) -> list[list[tuple[float, float]]]:
+    """Fallback board-outline reconstruction by stitching layer-11 LINE and ARC segments into closed loops."""
+    segs: list[list[tuple[float, float]]] = []
+    for v in live.get("LINE", {}).values():
+        if int(v.get("layerId", -1)) != 11:
+            continue
+        p0 = (float(v["startX"]) * MIL_TO_MM, float(v["startY"]) * MIL_TO_MM)
+        p1 = (float(v["endX"]) * MIL_TO_MM, float(v["endY"]) * MIL_TO_MM)
+        if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > 1e-6:
+            segs.append([p0, p1])
+    for v in live.get("ARC", {}).values():
+        if int(v.get("layerId", -1)) != 11:
+            continue
+        x0, y0 = float(v["startX"]), float(v["startY"])
+        x1, y1 = float(v["endX"]), float(v["endY"])
+        ang = float(v.get("angle", 0.0))
+        pts = [(x0 * MIL_TO_MM, y0 * MIL_TO_MM)] + [
+            (px * MIL_TO_MM, py * MIL_TO_MM)
+            for px, py in _sample_arc_points(x0, y0, x1, y1, ang, max_seg_deg=10.0)
+        ]
+        if len(pts) >= 2:
+            segs.append(pts)
+
+    if not segs:
+        return []
+
+    used = [False] * len(segs)
+    loops: list[list[tuple[float, float]]] = []
+
+    for start_idx in range(len(segs)):
+        if used[start_idx]:
+            continue
+        used[start_idx] = True
+        chain = list(segs[start_idx])
+        while True:
+            tail = chain[-1]
+            # Check if chain has closed back onto start
+            if len(chain) >= 4 and math.hypot(tail[0] - chain[0][0], tail[1] - chain[0][1]) <= tol_mm:
+                chain.pop()  # remove duplicated closing endpoint
+                loops.append(chain)
+                break
+            best_i = -1
+            best_rev = False
+            best_d = tol_mm
+            for i, s in enumerate(segs):
+                if used[i]:
+                    continue
+                d_head = math.hypot(tail[0] - s[0][0], tail[1] - s[0][1])
+                if d_head <= best_d:
+                    best_d = d_head
+                    best_i = i
+                    best_rev = False
+                d_tail = math.hypot(tail[0] - s[-1][0], tail[1] - s[-1][1])
+                if d_tail <= best_d:
+                    best_d = d_tail
+                    best_i = i
+                    best_rev = True
+            if best_i < 0:
+                # Check if nearly closed within relaxed tolerance
+                if len(chain) >= 3 and math.hypot(tail[0] - chain[0][0], tail[1] - chain[0][1]) <= 2.0 * tol_mm:
+                    loops.append(chain)
+                break
+            used[best_i] = True
+            nxt = list(reversed(segs[best_i])) if best_rev else list(segs[best_i])
+            chain.extend(nxt[1:])
+    return [lp for lp in loops if len(lp) >= 3]
+
+
 def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
     """Parse an EasyEDA Pro V3 project into the decoupled board_physics contract."""
     path = Path(input_path)
@@ -358,13 +428,15 @@ def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
     copper_layer_ids = [c["layer_id"] for c in copper_layers]
     copper_layer_set = set(copper_layer_ids)
 
-    # 2. Board outline
+    # 2. Board outline (POLY on layer 11 / BOARD_OUTLINE preferred; fallback to stitched layer-11 LINE/ARC)
     outline_polys: list[list[tuple[float, float]]] = []
     for v in live.get("POLY", {}).values():
         if v.get("polyType") == "BOARD_OUTLINE" or v.get("layerId") == 11:
             pts = _decode_single_path(v.get("path", []), MIL_TO_MM)
             if len(pts) >= 3:
                 outline_polys.append(pts)
+    if not outline_polys:
+        outline_polys = _stitch_outline_segments(live)
     if not outline_polys:
         raise ValueError("Board outline not found on layer 11 / BOARD_OUTLINE")
 

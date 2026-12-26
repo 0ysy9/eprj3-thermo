@@ -76,3 +76,30 @@ def test_poured_stroke_and_blind_via_rule_parsing(tmp_path: Path) -> None:
     assert bp["vias"][0]["layers"] == [1, 15]
     grid = build_board_grid(bp, grid_mm=0.5)
     assert int(grid.copper_mask[0].sum()) > 10
+
+
+def test_board_outline_fallback_from_layer11_lines(tmp_path: Path) -> None:
+    """When layer 11 has no POLY, reconstruct closed board outline by stitching layer-11 LINEs."""
+    def rec(rtype: str, rid: str, tk: int, payload: dict) -> str:
+        return json.dumps({"type": rtype, "id": rid, "ticket": tk}) + "||" + json.dumps(payload) + "|"
+
+    epcb = tmp_path / "line_outline.epcb2"
+    # 4 out-of-order, mixed-direction LINEs forming a 1000 x 500 mil (25.4 x 12.7 mm) rectangle
+    lines = [
+        json.dumps({"type": "DOCHEAD", "ticket": 1}) + "||" + json.dumps({"docType": "PCB"}) + "|",
+        rec("LAYER", '["LAYER",1]', 2, {"layerId": 1, "layerType": "TOP", "layerName": "Top", "use": True}),
+        rec("LAYER", '["LAYER",2]', 3, {"layerId": 2, "layerType": "BOTTOM", "layerName": "Bottom", "use": True}),
+        rec("LAYER_PHYS", '["LAYER_PHYS",1]', 4, {"thickness": 1.378, "zIndex": 1000}),
+        rec("LAYER_PHYS", '["LAYER_PHYS",2]', 5, {"thickness": 1.378, "zIndex": 9000}),
+        rec("LINE", "e1", 6, {"layerId": 11, "netName": "", "startX": 0, "startY": 0, "endX": 1000, "endY": 0, "width": 10}),
+        rec("LINE", "e3", 7, {"layerId": 11, "netName": "", "startX": 0, "startY": 500, "endX": 1000, "endY": 500, "width": 10}),
+        rec("LINE", "e2", 8, {"layerId": 11, "netName": "", "startX": 1000, "startY": 500, "endX": 1000, "endY": 0, "width": 10}),
+        rec("LINE", "e4", 9, {"layerId": 11, "netName": "", "startX": 0, "startY": 500, "endX": 0, "endY": 0, "width": 10}),
+    ]
+    epcb.write_text("\n".join(lines), encoding="utf-8")
+    bp = parse_board_physics(epcb)
+    assert abs(bp["board"]["bbox_mm"]["width"] - 25.4) < 1e-3
+    assert abs(bp["board"]["bbox_mm"]["height"] - 12.7) < 1e-3
+    assert len(bp["board"]["outline_mm"]) == 4
+    grid = build_board_grid(bp, grid_mm=0.5)
+    assert int(grid.board_mask.sum()) > 1000

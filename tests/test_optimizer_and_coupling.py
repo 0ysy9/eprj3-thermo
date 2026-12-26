@@ -164,9 +164,66 @@ def test_optional_temp_dependent_copper_conductivity_coupling() -> None:
     assert cp["converged"] is True
     assert cp["delta_ir_drop_mv"] > 5.0
     assert cp["delta_T_top_c"] > 1.0
+    assert all("max_grid_delta_c" in h for h in cp["history"])
+    assert cp["history"][-1]["max_grid_delta_c"] <= 0.2
 
     # Hotter copper => higher resistivity => higher IR-drop, Joule power, and peak temperature
     assert res_coupled.summary["power_nets"][0]["ir_drop_mv"] > res_const.summary["power_nets"][0]["ir_drop_mv"]
     assert res_coupled.summary["power_nets"][0]["joule_power_mw"] > res_const.summary["power_nets"][0]["joule_power_mw"]
     assert res_coupled.summary["thermal"]["T_top_max_c"] > res_const.summary["thermal"]["T_top_max_c"]
     assert res_coupled.summary["thermal"]["energy_balance_rel_err"] < 1e-10
+
+
+def test_stroked_polygon_closing_edge_and_large_existing_via_clearance() -> None:
+    """Verify stroked polygon closing edge (n-1 -> 0) and large existing same-net via radius avoidance."""
+    # 1. Stroked foreign triangle where the closing edge (ring[2] -> ring[0]) runs along x=10, y in [0..10]
+    board_stroke = {
+        "tracks": [],
+        "vias": [],
+        "pads": [],
+        "npth_holes": [],
+        "keepouts": [],
+        "pours": [
+            {
+                "id": "s1",
+                "source": "POURED",
+                "layer_id": 1,
+                "net": "VCC",
+                "fill": False,
+                "stroke_width_mm": 0.4,  # hw = 0.2
+                "rings_mm": [[[10.0, 0.0], [20.0, 5.0], [10.0, 10.0]]],  # closing edge: (10,10) -> (10,0)
+            }
+        ],
+    }
+    # req = via_r(0.30) + clr(0.25) + stroke_hw(0.20) = 0.75 mm -> x=9.5 (dist 0.50) must be rejected!
+    assert not _vector_foreign_clearance_ok(9.5, 5.0, board_stroke, "GND", 0.30, 0.25)
+    assert _vector_foreign_clearance_ok(9.0, 5.0, board_stroke, "GND", 0.30, 0.25)
+
+    # 2. Large existing same-net via (via_diameter = 2.0 mm -> ex_r = 1.0 mm) inside hotspot
+    bp = load_board_physics(CASE1_DIR / "power_stage_2l.eprj3")
+    bp_big = json.loads(json.dumps(bp))
+    big_vx, big_vy = 24.0, 21.0
+    bp_big["vias"].append(
+        {
+            "id": "big_existing_via",
+            "net": "PWR_DRAIN",
+            "via_type": "NORMAL",
+            "rule_name": "",
+            "center_mm": [big_vx, big_vy],
+            "hole_diameter_mm": 1.2,
+            "via_diameter_mm": 2.0,
+            "layers": [1, 2],
+        }
+    )
+    cfg = json.loads((CASE1_DIR / "sim_config_fr4.json").read_text(encoding="utf-8"))
+    res = run_coupled_simulation(bp_big, cfg)
+    plan = plan_thermal_vias(
+        bp_big, res, target_net="PWR_DRAIN", t_threshold_c=100.0, pitch_mm=1.2, via_diameter_mm=0.60, max_vias=25
+    )
+    assert plan["status"] == "planned"
+    assert plan["planned_count"] >= 10
+    # Required center-to-center distance >= max(0.9*1.2*0.92, 0.30 + 1.00 + 0.15) = 1.45 mm
+    for v in plan["planned_vias"]:
+        dx = v["center_mm"][0] - big_vx
+        dy = v["center_mm"][1] - big_vy
+        assert (dx * dx + dy * dy) ** 0.5 >= 1.449

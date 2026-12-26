@@ -1083,11 +1083,12 @@ def run_coupled_simulation(
             {
                 "iter": 0,
                 "T_top_max_c": round(init_t, 2),
+                "max_grid_delta_c": 0.0,
                 "primary_ir_drop_mv": round(init_dv, 3),
                 "total_joule_mw": round(float(total_joule.sum()) * 1e3, 3),
             }
         ]
-        prev_t = init_t
+        prev_T_grid = th["T_grid"].copy()
         converged = False
         for it in range(1, max_iter + 1):
             # Map thermal layer temperatures onto electrical copper layers
@@ -1104,18 +1105,21 @@ def run_coupled_simulation(
             th = _solve_thermal(total_joule)
             cur_t = float(th["T_top_max_c"])
             cur_dv = float(power_net_reports[0]["ir_drop_mv"])
+            diff = np.abs(th["T_grid"] - prev_T_grid)
+            max_grid_delta = float(np.nanmax(diff)) if np.any(np.isfinite(diff)) else 0.0
             history.append(
                 {
                     "iter": it,
                     "T_top_max_c": round(cur_t, 2),
+                    "max_grid_delta_c": round(max_grid_delta, 4),
                     "primary_ir_drop_mv": round(cur_dv, 3),
                     "total_joule_mw": round(float(total_joule.sum()) * 1e3, 3),
                 }
             )
-            if abs(cur_t - prev_t) <= tol_c:
+            if max_grid_delta <= tol_c:
                 converged = True
                 break
-            prev_t = cur_t
+            prev_T_grid = th["T_grid"].copy()
 
         coupling_info = {
             "enabled": True,

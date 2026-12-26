@@ -80,6 +80,13 @@ def _polygon_rings_clearance_ok(
                 x1, y1 = float(ring[i + 1][0]), float(ring[i + 1][1])
                 if _point_to_segment_dist_mm(vx, vy, x0, y0, x1, y1) < edge_req - 1e-6:
                     return False
+            # Also check closing segment (ring[n-1] -> ring[0]) when n >= 3 and endpoints differ
+            if n >= 3:
+                lx, ly = float(ring[-1][0]), float(ring[-1][1])
+                fx, fy = float(ring[0][0]), float(ring[0][1])
+                if math.hypot(lx - fx, ly - fy) > 1e-9:
+                    if _point_to_segment_dist_mm(vx, vy, lx, ly, fx, fy) < edge_req - 1e-6:
+                        return False
 
     if is_fill and inside_evenodd:
         return False
@@ -337,9 +344,13 @@ def plan_thermal_vias(
             ),
         }
 
-    # Existing via coordinates (avoid overlapping already-drilled vias)
-    existing_xy = [
-        (float(v["center_mm"][0]), float(v["center_mm"][1]))
+    # Existing via coordinates & actual pad radii (avoid overlapping already-drilled vias, including large vias)
+    existing_vias_xyr = [
+        (
+            float(v["center_mm"][0]),
+            float(v["center_mm"][1]),
+            0.5 * float(v.get("via_diameter_mm", 0.6)),
+        )
         for v in board_data.get("vias", [])
     ]
 
@@ -408,7 +419,10 @@ def plan_thermal_vias(
                 break
             if any(math.hypot(vx - ox, vy - oy) < min_spacing for ox, oy in placed_xy):
                 continue
-            if any(math.hypot(vx - ex, vy - ey) < min_spacing * 0.9 for ex, ey in existing_xy):
+            if any(
+                math.hypot(vx - ex, vy - ey) < max(min_spacing * 0.9, via_r + ex_r + 0.15)
+                for ex, ey, ex_r in existing_vias_xyr
+            ):
                 continue
             if not _vector_foreign_clearance_ok(vx, vy, board_data, target_net, via_r, clearance_mm):
                 continue
