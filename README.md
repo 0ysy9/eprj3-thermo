@@ -79,7 +79,11 @@
 | **案例 2：真实 4 层开源板 `CH32H417`** (`33.38×33.38 mm`，1,086 直线、201 弧、250 过孔、376 焊盘含 72 颗多层 PTH、含 `TP1` 回退) | `3V3` `1.5 A` + `U1` `1.5 W` (`0.50 mm` / `0.25 mm`) | Supercover 保证 `0.50 mm` 跨层连通 **16/16 焊盘**（含 250 过孔 + 72 PTH 铜筒）；压降 `63.37` / `114.32 mV`；$|\mathbf{B}|_{\max} = 145.31$ / `148.26 μT`；4 层峰值温度 **`136.25 °C`** / **`143.30 °C`**（能量守恒误差 `< 1.4×10⁻¹²`） | `0.94 s` / `5.04 s`（磁观测 `14.9` / `52.0 ms`） | **PASS**（离线 `derived` 快照可免网复现） |
 | **案例 3：官方 `eprj3-example` 两轮 ECO 幂等回写 + 异网占满防呆** | 离线防呆 + `JLCEDA Pro 4.1.140` CLI 实机两轮回写 | 异网占满场景安全返回 `skipped_no_safe_space`（0 冲突）；第 1 轮写入 `4` 孔、第 2 轮改间距删旧 `4` 建新 `6` 孔（磁盘/重开均精确匹配 `6/6`，无重复叠加），残留活动会话 **`0`** | 约 `56 s` / 轮（含重开核验） | **PASS** |
 
-> **案例 1 电流路径说明**：`fixtures/power_stage_2l/sim_config_fr4.json` 中 `power_nets[0].layer_id = 1` 刻意固定顶层直流电流路径，以便在完全一致的焦耳热与磁场基线下，独立对照「FR-4 无孔 vs FR-4 加散热过孔 vs 单面铝基板」的纯导热降温收益（若移除 `layer_id: 1`，同网散热过孔将同时分流部分直流电流并进一步降低压降与焦耳热）。另外，可通过 CLI 传入 `--temp-dependent-cu`（或在 `sim_config` 中设置 `"temp_dependent_cu": true`）启用铜电导率温度修正双向迭代，收敛判据采用全板所有热层最大格点温差（案例 1 在 `0.50 mm` 下经 3 轮收敛：顶层峰值由 `194.01 °C` 升至 `199.77 °C`，压降由 `47.06 mV` 升至 `69.23 mV`）。
+> **案例 1 电流路径与可选高阶物理模式说明**：`fixtures/power_stage_2l/sim_config_fr4.json` 中 `power_nets[0].layer_id = 1` 刻意固定顶层直流电流路径，以便在完全一致的焦耳热与磁场基线下，独立对照「FR-4 无孔 vs FR-4 加散热过孔 vs 单面铝基板」的纯导热降温收益（若移除 `layer_id: 1`，同网散热过孔将同时分流部分直流电流并进一步降低压降与焦耳热）。以下高阶物理模式均为 **Opt-in（默认关闭，不影响既有基准）**：
+> - **铜电导率温度修正（`--temp-dependent-cu`）**：按全板所有热层最大格点温差迭代收敛（案例 1 在 `0.50 mm` 下经 3 轮收敛：峰值由 `194.01 °C` 升至 `199.77 °C`，压降由 `47.06 mV` 升至 `69.23 mV`）。
+> - **非线性自然对流与热辐射（`--nonlinear-convection`，默认发射率 $\varepsilon=0.85$）**：逐单元迭代耦合 $h_{\text{conv}}(T) \propto \Delta T^{0.25}$ 与 Stefan–Boltzmann 辐射项（案例 1 经 4 轮收敛至 `161.53 °C`，顶面等效均值 `16.85 W/(m²·K)`，能量守恒误差 `2.7×10⁻¹³`）。
+> - **Power + 回流地平面闭环磁场（`return_net` / 有符号 `current_a`）**：多网矢量叠加 3D 电流场计算近场 $|\mathbf{B}|$（测试板 $z=2\text{ mm}$ 下完整 `GND` 回流抵消近场 $|\mathbf{B}|$ 约 `27.5%`，加入平面分割槽后槽上方 $|\mathbf{B}|$ 抬升 `+26.1%`、全局峰值抬升 `+44.5%`）。
+> - **2.5D 瞬态热响应（`eprj3-thermo transient`）**：基于隐式 Backward Euler 单次 LU 分解支持阶跃与脉冲占空比负载（案例 1 阶跃热时间常数 $\tau_{63\%} \approx 30.15\text{ s}$，`600 s` 末温 `192.93 °C`，与稳态解偏差 `< 0.6%`）。
 
 ---
 
@@ -115,6 +119,25 @@ eprj3-thermo run fixtures/power_stage_2l/power_stage_2l.eprj3 \
 eprj3-thermo solve fixtures/derived/ch32h417_board_physics.json \
   --config fixtures/derived/ch32h417_sim_config.json \
   -o out/case2_ch32h417
+
+# 一键 4 方案工艺选型扫描（FR-4 1oz / 2oz / 1oz+自动散热过孔 / 单面铝基板，输出对比表）
+eprj3-thermo sweep fixtures/power_stage_2l/power_stage_2l.eprj3 \
+  --config fixtures/power_stage_2l/sim_config_fr4.json \
+  --threshold 100 \
+  --max-vias 25 \
+  -o out/case1_sweep
+
+# 零配置档快速体验：对任意陌生板开启 --auto-heat 自动推断核心发热器件（无需手写 sim_config.json）
+eprj3-thermo solve fixtures/derived/ch32h417_board_physics.json --auto-heat -o out/ch32_auto
+
+# 可选高阶物理模式：非线性自然对流+热辐射 / 2.5D 瞬态热响应（支持 step 与 pulse 脉冲占空比）
+eprj3-thermo solve fixtures/power_stage_2l/power_stage_2l.eprj3 \
+  --config fixtures/power_stage_2l/sim_config_fr4.json \
+  --nonlinear-convection -o out/case1_nonlinear
+
+eprj3-thermo transient fixtures/power_stage_2l/power_stage_2l.eprj3 \
+  --config fixtures/power_stage_2l/sim_config_fr4.json \
+  --duration-s 120 --dt-s 5 --load-mode step -o out/case1_transient.json
 ```
 
 生成完成后，直接用浏览器以 `file://` 打开 `out/case1_fr4/thermal_emi_report.html` 即可交互查看温度场、压降/电流密度、近场 $|\mathbf{B}|$ 与 **优化前 / 优化后对比滑块**。
