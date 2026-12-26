@@ -220,6 +220,43 @@ def _detect_hotspot_net(
     return board_data["nets"][0] if board_data.get("nets") else None
 
 
+def _validate_via_plan_params(
+    pitch_mm: float,
+    hole_diameter_mm: float,
+    via_diameter_mm: float,
+    clearance_mm: float,
+    board_edge_margin_mm: float,
+    max_vias: int,
+) -> None:
+    """Validate geometric and numeric inputs for plan_thermal_vias()."""
+    for name, val in (
+        ("pitch_mm", pitch_mm),
+        ("hole_diameter_mm", hole_diameter_mm),
+        ("via_diameter_mm", via_diameter_mm),
+        ("clearance_mm", clearance_mm),
+        ("board_edge_margin_mm", board_edge_margin_mm),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"Invalid planner parameter {name!r}: expected finite number, got {val!r}")
+    if float(pitch_mm) <= 0.0:
+        raise ValueError(f"Invalid planner parameter 'pitch_mm': must be > 0, got {pitch_mm!r}")
+    if float(hole_diameter_mm) <= 0.0:
+        raise ValueError(f"Invalid planner parameter 'hole_diameter_mm': must be > 0, got {hole_diameter_mm!r}")
+    if float(via_diameter_mm) <= float(hole_diameter_mm):
+        raise ValueError(
+            f"Invalid planner parameters: 'via_diameter_mm' ({via_diameter_mm}) "
+            f"must be > 'hole_diameter_mm' ({hole_diameter_mm})"
+        )
+    if float(clearance_mm) < 0.0:
+        raise ValueError(f"Invalid planner parameter 'clearance_mm': must be >= 0, got {clearance_mm!r}")
+    if float(board_edge_margin_mm) < 0.0:
+        raise ValueError(
+            f"Invalid planner parameter 'board_edge_margin_mm': must be >= 0, got {board_edge_margin_mm!r}"
+        )
+    if isinstance(max_vias, bool) or not isinstance(max_vias, int) or max_vias < 0:
+        raise ValueError(f"Invalid planner parameter 'max_vias': must be integer >= 0, got {max_vias!r}")
+
+
 def plan_thermal_vias(
     board_data: dict[str, Any],
     sim_result: CoupledSimulationResult,
@@ -235,6 +272,14 @@ def plan_thermal_vias(
     force: bool = False,
 ) -> dict[str, Any]:
     """Plan an obstacle-avoiding same-net thermal via array around over-temperature copper."""
+    _validate_via_plan_params(
+        pitch_mm=pitch_mm,
+        hole_diameter_mm=hole_diameter_mm,
+        via_diameter_mm=via_diameter_mm,
+        clearance_mm=clearance_mm,
+        board_edge_margin_mm=board_edge_margin_mm,
+        max_vias=max_vias,
+    )
     substrate = str(sim_result.config.get("substrate", "fr4")).lower()
     if substrate == "aluminum_mcpcb":
         return {
