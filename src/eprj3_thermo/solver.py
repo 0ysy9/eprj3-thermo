@@ -103,6 +103,14 @@ def _validate_sim_config(cfg: dict[str, Any]) -> None:
         if not math.isfinite(oz) or oz <= 0.0:
             raise ValueError(f"Invalid sim_config parameter 'copper_oz': must be > 0, got {oz!r}")
 
+    raw_z = cfg.get("z_mm")
+    try:
+        z_val = float(raw_z)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid sim_config parameter 'z_mm': expected finite real number, got {raw_z!r}") from exc
+    if not math.isfinite(z_val):
+        raise ValueError(f"Invalid sim_config parameter 'z_mm': must be finite, got {z_val!r}")
+
 
 def merge_sim_config(user_cfg: dict[str, Any] | None) -> dict[str, Any]:
     """Merge partial user simulation config onto defaults and validate physical parameters."""
@@ -425,11 +433,15 @@ def compute_biot_savart_plane(
 
     dz_vec = obs_z_m - sz
     dz2_vec = dz_vec * dz_vec
+    # Finite-cell singularity softening ONLY for near-coincident points (r < 0.1 * grid_m)
+    r2_thresh = (0.1 * grid_m) ** 2
+    r2_soft = max((0.25 * grid_m) ** 2, 1e-18)
     for i0 in range(0, n_obs, batch_size):
         i1 = min(n_obs, i0 + batch_size)
         rx = ox[i0:i1, None] - sx[None, :]
         ry = oy[i0:i1, None] - sy[None, :]
         r2 = rx * rx + ry * ry + dz2_vec[None, :]
+        r2 = np.where(r2 < r2_thresh, r2_soft, r2)
         inv_r3 = 1.0 / (r2 * np.sqrt(r2))
         Bx[i0:i1] = inv_r3 @ (my * dz_vec)
         By[i0:i1] = -(inv_r3 @ (mx * dz_vec))
