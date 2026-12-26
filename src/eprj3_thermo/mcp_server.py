@@ -28,6 +28,25 @@ except ImportError:
     _MCP_MAJOR = 1
 
 
+def _apply_coupling_overrides(
+    sim_config: dict[str, Any] | None,
+    temp_dependent_cu: bool,
+    cu_alpha_per_k: float,
+) -> dict[str, Any] | None:
+    """Merge optional MCP bidirectional electro-thermal coupling kwargs onto sim_config."""
+    alpha_customized = abs(float(cu_alpha_per_k) - 0.00393) >= 1e-12
+    if sim_config is None and not temp_dependent_cu and not alpha_customized:
+        return None
+    merged = dict(sim_config) if sim_config else {}
+    if temp_dependent_cu:
+        merged["temp_dependent_cu"] = True
+    elif "temp_dependent_cu" not in merged:
+        merged["temp_dependent_cu"] = False
+    if alpha_customized or "cu_alpha_per_k" not in merged:
+        merged["cu_alpha_per_k"] = float(cu_alpha_per_k)
+    return merged
+
+
 def create_mcp_server() -> Any:
     """Create and configure the eprj3-thermo MCP server instance."""
     mcp = _MCPServerClass("eprj3-thermo")
@@ -60,10 +79,21 @@ def create_mcp_server() -> Any:
         input_path: str,
         sim_config: dict[str, Any] | None = None,
         output_dir: str | None = None,
+        temp_dependent_cu: bool = False,
+        cu_alpha_per_k: float = 0.00393,
     ) -> dict[str, Any]:
-        """Run coupled 2.5D FVM DC IR-Drop, steady-state thermal, Biot-Savart near-field, and EMI split-plane check."""
+        """Run coupled 2.5D FVM DC IR-Drop, steady-state thermal, Biot-Savart near-field, and EMI split-plane check.
+
+        Args:
+            input_path: Path to an EasyEDA Pro project (.eprj3/.epcb2/.epro2) or board_physics.json.
+            sim_config: Optional simulation configuration dict (merged onto default parameters).
+            output_dir: Optional output directory to save summary.json, thermal_emi_report.html, and report.md.
+            temp_dependent_cu: Enable optional bidirectional electro-thermal sigma(T) iterations.
+            cu_alpha_per_k: Copper temperature coefficient of resistance at 20 C (1/K, default 0.00393).
+        """
         bp = load_board_physics(input_path)
-        res = run_coupled_simulation(bp, sim_config)
+        eff_cfg = _apply_coupling_overrides(sim_config, temp_dependent_cu, cu_alpha_per_k)
+        res = run_coupled_simulation(bp, eff_cfg)
         artifacts: list[str] = []
         if output_dir:
             out = Path(output_dir)
@@ -94,10 +124,34 @@ def create_mcp_server() -> Any:
         verify_reopen: bool = True,
         allow_existing_copy: bool = False,
         report_dir: str | None = None,
+        temp_dependent_cu: bool = False,
+        cu_alpha_per_k: float = 0.00393,
     ) -> dict[str, Any]:
-        """Plan obstacle-avoiding thermal vias, optionally write back via lceda-pro CLI, and evaluate Before vs After delta-T."""
+        """Plan obstacle-avoiding thermal vias, optionally write back via lceda-pro CLI, and evaluate Before vs After delta-T.
+
+        Args:
+            input_path: Path to an EasyEDA Pro project (.eprj3/.epcb2/.epro2) or board_physics.json.
+            sim_config: Optional simulation configuration dict (merged onto default parameters).
+            target_net: Copper net for thermal via stitching (auto-detected from top hotspot if omitted).
+            t_threshold_c: Over-temperature threshold (deg C) for planning thermal vias.
+            pitch_mm: Center-to-center thermal via lattice pitch (mm).
+            hole_diameter_mm: Thermal via drill diameter (mm, default 0.30).
+            via_diameter_mm: Thermal via pad outer diameter (mm, default 0.60).
+            clearance_mm: Minimum clearance to all-layer foreign copper, keepouts, and slots (mm).
+            max_vias: Maximum number of planned thermal vias.
+            force: Plan vias around top-20% hotspot even when peak temperature is below t_threshold_c.
+            execute_writeback: If True, execute idempotent lceda-pro CLI writeback on an isolated copy.
+            output_copy_dir: Isolated output copy directory (required when execute_writeback=True).
+            cli_bin: Optional path to lceda-pro CLI binary.
+            verify_reopen: Re-open written copy in a fresh CLI session to verify persisted vias.
+            allow_existing_copy: Allow ECO update in an existing managed copy directory with manifest.
+            report_dir: Optional directory to save thermal_emi_report.html and report.md.
+            temp_dependent_cu: Enable optional bidirectional electro-thermal sigma(T) iterations.
+            cu_alpha_per_k: Copper temperature coefficient of resistance at 20 C (1/K, default 0.00393).
+        """
         bp = load_board_physics(input_path)
-        before = run_coupled_simulation(bp, sim_config)
+        eff_cfg = _apply_coupling_overrides(sim_config, temp_dependent_cu, cu_alpha_per_k)
+        before = run_coupled_simulation(bp, eff_cfg)
         plan = plan_thermal_vias(
             bp,
             before,
@@ -124,7 +178,7 @@ def create_mcp_server() -> Any:
                 allow_existing_copy=allow_existing_copy,
             )
             bp_after = load_board_physics(output_copy_dir)
-            after = run_coupled_simulation(bp_after, sim_config)
+            after = run_coupled_simulation(bp_after, eff_cfg)
             eval_res = {
                 "before": before,
                 "after": after,
@@ -143,7 +197,7 @@ def create_mcp_server() -> Any:
                 },
             }
         else:
-            eval_res = evaluate_before_after(bp, sim_config or {}, plan, before_result=before)
+            eval_res = evaluate_before_after(bp, eff_cfg or {}, plan, before_result=before)
 
         artifacts: list[str] = []
         if report_dir:
