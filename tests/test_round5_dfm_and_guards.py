@@ -17,7 +17,6 @@ from typing import Any
 import pytest
 
 import eprj3_thermo.cli as cli_mod
-import eprj3_thermo.mcp_server as mcp_mod
 from eprj3_thermo.optimizer import _vector_foreign_clearance_ok, evaluate_before_after, plan_thermal_vias
 from eprj3_thermo.parser import build_board_grid, load_board_physics
 from eprj3_thermo.report import generate_html_report, generate_markdown_report
@@ -328,37 +327,43 @@ def test_eco_zero_via_cleanup_cli_mcp_and_write_js_inbatch_dedup(
     assert rc2 == 0
     assert len(cli_calls) == 0
 
-    # 2. MCP `plan_and_writeback_vias`: execute_writeback=True + allow_existing_copy=True + manifest -> triggers writeback([])
-    mcp_calls: list[dict[str, Any]] = []
+    # 2. MCP `plan_and_writeback_vias` (lazy import so non-MCP minimal environments can run this module)
+    try:
+        import eprj3_thermo.mcp_server as mcp_mod
+    except ImportError:
+        mcp_mod = None
 
-    def _fake_wb_mcp(**kwargs: Any) -> dict[str, Any]:
-        mcp_calls.append(kwargs)
-        return {
-            "status": "written",
-            "eco_round": 2,
-            "deleted_count": 4,
-            "created_count": 0,
-            "disk_via_count": 0,
-            "verified_reopen": True,
-            "residual_active_sessions": 0,
-        }
+    if mcp_mod is not None:
+        mcp_calls: list[dict[str, Any]] = []
 
-    monkeypatch.setattr(mcp_mod, "writeback_thermal_vias", _fake_wb_mcp)
-    server = mcp_mod.create_mcp_server()
-    tool_fn = server._tool_manager._tools["plan_and_writeback_vias"].fn
-    sim_cfg = json.loads((CASE1_DIR / "sim_config_fr4.json").read_text(encoding="utf-8"))
-    mcp_res = tool_fn(
-        input_path=str(CASE1_DIR / "power_stage_2l.eprj3"),
-        sim_config=sim_cfg,
-        t_threshold_c=500.0,
-        execute_writeback=True,
-        output_copy_dir=str(managed_copy),
-        allow_existing_copy=True,
-    )
-    assert len(mcp_calls) == 1
-    assert mcp_calls[0]["planned_vias"] == []
-    assert mcp_res["writeback"]["deleted_count"] == 4
-    assert mcp_res["writeback"]["created_count"] == 0
+        def _fake_wb_mcp(**kwargs: Any) -> dict[str, Any]:
+            mcp_calls.append(kwargs)
+            return {
+                "status": "written",
+                "eco_round": 2,
+                "deleted_count": 4,
+                "created_count": 0,
+                "disk_via_count": 0,
+                "verified_reopen": True,
+                "residual_active_sessions": 0,
+            }
+
+        monkeypatch.setattr(mcp_mod, "writeback_thermal_vias", _fake_wb_mcp)
+        server = mcp_mod.create_mcp_server()
+        tool_fn = server._tool_manager._tools["plan_and_writeback_vias"].fn
+        sim_cfg = json.loads((CASE1_DIR / "sim_config_fr4.json").read_text(encoding="utf-8"))
+        mcp_res = tool_fn(
+            input_path=str(CASE1_DIR / "power_stage_2l.eprj3"),
+            sim_config=sim_cfg,
+            t_threshold_c=500.0,
+            execute_writeback=True,
+            output_copy_dir=str(managed_copy),
+            allow_existing_copy=True,
+        )
+        assert len(mcp_calls) == 1
+        assert mcp_calls[0]["planned_vias"] == []
+        assert mcp_res["writeback"]["deleted_count"] == 4
+        assert mcp_res["writeback"]["created_count"] == 0
 
     # 3. Verify _WRITE_JS includes same-batch deduplication against newly created vias (< 1.0 mil)
     assert "const occupied = afterDelVias.map(" in _WRITE_JS
