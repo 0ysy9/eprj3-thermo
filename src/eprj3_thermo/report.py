@@ -122,8 +122,10 @@ def generate_markdown_report(
         "| 指标 | 优化前基线 | 优化后闭环复算 | 变化量 |",
         "| :--- | ---: | ---: | ---: |",
     ]
+    pth_b = int(th.get("pth_barrels_applied", 0))
     if after is not None and after is not before:
         th_a = after.summary["thermal"]
+        pth_a = int(th_a.get("pth_barrels_applied", 0))
         dt_top = th_a["T_top_max_c"] - th["T_top_max_c"]
         dt_bot = th_a["T_bot_max_c"] - th["T_bot_max_c"]
         lines.append(
@@ -133,12 +135,16 @@ def generate_markdown_report(
             f"| 底层峰值温度 | `{th['T_bot_max_c']:.2f} °C` | `{th_a['T_bot_max_c']:.2f} °C` | `{dt_bot:+.2f} °C` |"
         )
         lines.append(
-            f"| 参与导热过孔数 | `{th['vias_applied']}` | `{th_a['vias_applied']}` | `+{th_a['vias_applied'] - th['vias_applied']}` |"
+            f"| 参与导热过孔 / PTH 铜筒 | `普通过孔 {th['vias_applied']} 颗 / PTH 焊盘铜筒 {pth_b} 颗` "
+            f"| `普通过孔 {th_a['vias_applied']} 颗 / PTH 焊盘铜筒 {pth_a} 颗` "
+            f"| `过孔 {th_a['vias_applied'] - th['vias_applied']:+d} 颗` |"
         )
     else:
         lines.append(f"| 顶层峰值温度 | `{th['T_top_max_c']:.2f} °C`（热点 `{th['top_hotspot_mm']}` mm） | — | — |")
         lines.append(f"| 底层峰值温度 | `{th['T_bot_max_c']:.2f} °C` | — | — |")
-        lines.append(f"| 参与导热过孔数 | `{th['vias_applied']}` | — | — |")
+        lines.append(
+            f"| 参与导热过孔 / PTH 铜筒 | `普通过孔 {th['vias_applied']} 颗 / PTH 焊盘铜筒 {pth_b} 颗` | — | — |"
+        )
 
     lines.append(
         f"| 能量守恒相对误差 | `{th['energy_balance_rel_err']:.2e}` | — | 总功率 `{th['total_power_in_w']:.3f} W` |"
@@ -657,6 +663,11 @@ if (emi.crossings && emi.crossings.length) {{
   document.getElementById("emi-box").innerHTML = `<p style="font-size:12.5px;color:#22c55e;margin:0 0 10px;">未检出跨参考平面（${{escHtml(emi.reference_net || "自动")}}）分割走线。</p>`;
 }}
 
+const pthBefore = sb.thermal.pth_barrels_applied ?? 0;
+const pthAfter = sa.thermal.pth_barrels_applied ?? pthBefore;
+const viaBarrelSummary = DATA.has_after
+  ? `普通过孔 ${{sb.thermal.vias_applied}} → ${{sa.thermal.vias_applied}} 颗 / PTH 焊盘铜筒 ${{pthAfter}} 颗`
+  : `普通过孔 ${{sb.thermal.vias_applied}} 颗 / PTH 焊盘铜筒 ${{pthBefore}} 颗`;
 const bcRows = [
   ["环境温度", `${{bc.t_amb_c}} °C`],
   ["顶/底对流换热系数", `${{bc.h_top_w_m2k}} / ${{bc.h_bot_w_m2k}} W/(m²·K)`],
@@ -665,6 +676,7 @@ const bcRows = [
   ["FR-4 导热 (XY / Z)", `${{bc.k_fr4_xy_w_mk}} / ${{bc.k_fr4_z_w_mk}} W/(m·K)`],
   ["铝基板介质 / 铝基", `${{bc.mcpcb_diel_thick_mm}} mm (${{bc.mcpcb_diel_k_w_mk}} W/m·K) · ${{bc.mcpcb_al_thick_mm}} mm Al`],
   ["过孔镀铜壁厚", `${{bc.via_plating_um}} μm`],
+  ["参与导热过孔 / PTH 铜筒", viaBarrelSummary],
   ["能量守恒误差", `${{sb.thermal.energy_balance_rel_err.toExponential(2)}}`]
 ];
 document.getElementById("bc-table").innerHTML = bcRows.map(([k, v]) => `<tr><th>${{escHtml(k)}}</th><td>${{escHtml(v)}}</td></tr>`).join("");
