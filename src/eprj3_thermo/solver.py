@@ -72,13 +72,46 @@ def get_default_sim_config() -> dict[str, Any]:
     }
 
 
+def _validate_sim_config(cfg: dict[str, Any]) -> None:
+    """Validate physical/numerical simulation parameters; raise ValueError on invalid inputs."""
+    for key in ("grid_mm", "b_field_grid_mm", "via_plating_um", "sigma_cu_s_m"):
+        raw = cfg.get(key)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid sim_config parameter {key!r}: expected finite number > 0, got {raw!r}") from exc
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Invalid sim_config parameter {key!r}: must be > 0, got {val!r}")
+
+    for key in ("h_top", "h_bot"):
+        raw = cfg.get(key)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid sim_config parameter {key!r}: expected finite number >= 0, got {raw!r}") from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"Invalid sim_config parameter {key!r}: must be >= 0, got {val!r}")
+
+    if cfg.get("copper_oz") is not None:
+        raw_oz = cfg["copper_oz"]
+        try:
+            oz = float(raw_oz)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid sim_config parameter 'copper_oz': expected finite number > 0, got {raw_oz!r}"
+            ) from exc
+        if not math.isfinite(oz) or oz <= 0.0:
+            raise ValueError(f"Invalid sim_config parameter 'copper_oz': must be > 0, got {oz!r}")
+
+
 def merge_sim_config(user_cfg: dict[str, Any] | None) -> dict[str, Any]:
-    """Merge partial user simulation config onto defaults."""
+    """Merge partial user simulation config onto defaults and validate physical parameters."""
     cfg = copy.deepcopy(get_default_sim_config())
     if user_cfg:
         for k, v in user_cfg.items():
             if v is not None or k in ("copper_oz", "emi_ref_net", "emi_check_nets"):
                 cfg[k] = copy.deepcopy(v)
+    _validate_sim_config(cfg)
     return cfg
 
 
@@ -1045,8 +1078,10 @@ def run_coupled_simulation(
             li = grid.layer_idx_map[int(hs["layer_id"])]
 
         hmask = np.zeros((grid.ny, grid.nx), dtype=bool)
+        target_xy: tuple[float, float] | None = None
         if hs.get("region_mm") and len(hs["region_mm"]) == 4:
             xmin, ymin, xmax, ymax = [float(v) for v in hs["region_mm"]]
+            target_xy = (0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
             hmask = (
                 (grid.xs_mm[None, :] >= xmin)
                 & (grid.xs_mm[None, :] <= xmax)
@@ -1056,6 +1091,7 @@ def run_coupled_simulation(
             )
         elif hs.get("center_mm") and len(hs["center_mm"]) == 2:
             cx, cy = float(hs["center_mm"][0]), float(hs["center_mm"][1])
+            target_xy = (cx, cy)
             sz = hs.get("size_mm") or [4.0, 4.0]
             hw, hh = 0.5 * float(sz[0]), 0.5 * float(sz[1])
             hmask = (
@@ -1066,7 +1102,8 @@ def run_coupled_simulation(
         elif hs.get("designator") and hs["designator"] in comp_by_desig:
             comp = comp_by_desig[hs["designator"]]
             li = grid.layer_idx_map.get(int(comp["layer_id"]), 0)
-            cx, cy = comp["center_mm"]
+            cx, cy = float(comp["center_mm"][0]), float(comp["center_mm"][1])
+            target_xy = (cx, cy)
             sz = hs.get("size_mm") or [6.0, 6.0]
             hw, hh = 0.5 * float(sz[0]), 0.5 * float(sz[1])
             hmask = (
@@ -1074,9 +1111,26 @@ def run_coupled_simulation(
                 & (np.abs(grid.ys_mm[:, None] - cy) <= hh)
                 & grid.board_mask
             )
+        elif isinstance(hs.get("bbox_mm"), dict):
+            hb = hs["bbox_mm"]
+            if all(k in hb for k in ("xmin", "ymin", "xmax", "ymax")):
+                target_xy = (
+                    0.5 * (float(hb["xmin"]) + float(hb["xmax"])),
+                    0.5 * (float(hb["ymin"]) + float(hb["ymax"])),
+                )
 
         if not np.any(hmask):
-            hmask[grid.ny // 2, grid.nx // 2] = True
+            by, bx = np.nonzero(grid.board_mask)
+            if len(by) == 0:
+                raise ValueError("Board outline rasterized to zero in-board cells; cannot place heat source.")
+            if target_xy is not None:
+                tx, ty = target_xy
+            else:
+                tx = float(grid.xs_mm[bx].mean())
+                ty = float(grid.ys_mm[by].mean())
+            d2 = (grid.xs_mm[bx] - tx) ** 2 + (grid.ys_mm[by] - ty) ** 2
+            k = int(np.argmin(d2))
+            hmask[int(by[k]), int(bx[k])] = True
         cnt = int(hmask.sum())
         dev_power[li][hmask] += pwr / cnt
         ys_h, xs_h = np.nonzero(hmask)
