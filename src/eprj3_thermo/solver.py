@@ -160,7 +160,9 @@ def solve_dc_ir_drop(
             gv = (2.0 * s1v * s2v / np.maximum(s1v + s2v, 1e-12)) * t_l
             _add_edges(uv, vv, gv)
 
-    # Via barrel vertical edges spanning via layer_indices
+    # Via and PTH pad barrel vertical edges spanning layer_indices
+    vias_applied = 0
+    pth_barrels_applied = 0
     for via in vias:
         ix, iy = via["ix"], via["iy"]
         if not (0 <= ix < nx and 0 <= iy < ny):
@@ -168,6 +170,7 @@ def solve_dc_ir_drop(
         d_hole_m = via["hole_mm"] * 1e-3
         area_barrel = math.pi * (d_hole_m + via_plating_m) * via_plating_m
         v_layers = sorted(set(via.get("layer_indices", list(range(n_layers)))))
+        applied_any = False
         for idx in range(len(v_layers) - 1):
             l0, l1 = v_layers[idx], v_layers[idx + 1]
             if 0 <= l0 < n_layers and 0 <= l1 < n_layers:
@@ -188,32 +191,55 @@ def solve_dc_ir_drop(
                             np.array([v], dtype=np.int32),
                             np.array([g_via], dtype=np.float64),
                         )
+                        applied_any = True
+        if applied_any:
+            if via.get("kind") == "pth_pad":
+                pth_barrels_applied += 1
+            else:
+                vias_applied += 1
 
-    src_ids = sorted({int(node_id[l, iy, ix]) for (l, iy, ix) in source_cells if node_id[l, iy, ix] >= 0})
+    raw_src_ids = sorted({int(node_id[l, iy, ix]) for (l, iy, ix) in source_cells if node_id[l, iy, ix] >= 0})
     snk_ids = sorted({int(node_id[l, iy, ix]) for (l, iy, ix) in sink_cells if node_id[l, iy, ix] >= 0})
-    if not src_ids or not snk_ids:
-        raise ValueError(f"Invalid source/sink mapping: src={len(src_ids)}, snk={len(snk_ids)}")
+    if not raw_src_ids or not snk_ids:
+        raise ValueError(f"Invalid source/sink mapping: src={len(raw_src_ids)}, snk={len(snk_ids)}")
+
+    snk_set = set(snk_ids)
+    src_ids = [sid for sid in raw_src_ids if sid not in snk_set]
+    overlap_cells_excluded = len(raw_src_ids) - len(src_ids)
+    if not src_ids:
+        raise ValueError(
+            f"Source and sink regions completely overlap on the active net grid "
+            f"({overlap_cells_excluded} overlapping cell(s)); refine grid_mm or separate source/sink coordinates."
+        )
 
     # Tiny leakage prevents singularity on disconnected copper islands of the same net
     diag += 1e-12
     rows.append(np.arange(n_nodes, dtype=np.int32))
     cols.append(np.arange(n_nodes, dtype=np.int32))
     vals.append(diag)
-    A = sparse.coo_matrix(
-        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
-        shape=(n_nodes, n_nodes),
-    ).tolil()
+
+    # Vectorized Dirichlet row elimination directly in COO -> CSR (avoids .tolil() overhead)
+    all_rows = np.concatenate(rows)
+    all_cols = np.concatenate(cols)
+    all_vals = np.concatenate(vals)
+
+    snk_arr = np.asarray(snk_ids, dtype=np.int32)
+    is_sink = np.zeros(n_nodes, dtype=bool)
+    is_sink[snk_arr] = True
+
+    keep = ~is_sink[all_rows]
+    bc_rows = np.concatenate([all_rows[keep], snk_arr])
+    bc_cols = np.concatenate([all_cols[keep], snk_arr])
+    bc_vals = np.concatenate([all_vals[keep], np.ones(len(snk_arr), dtype=np.float64)])
+
+    A = sparse.coo_matrix((bc_vals, (bc_rows, bc_cols)), shape=(n_nodes, n_nodes)).tocsr()
 
     rhs = np.zeros(n_nodes, dtype=np.float64)
-    i_per_src = current_a / len(src_ids)
-    for sid in src_ids:
-        rhs[sid] += i_per_src
-    for kid in snk_ids:
-        A.rows[kid] = [kid]
-        A.data[kid] = [1.0]
-        rhs[kid] = 0.0
+    src_arr = np.asarray(src_ids, dtype=np.int32)
+    rhs[src_arr] = current_a / len(src_ids)
+    rhs[snk_arr] = 0.0
 
-    V_vec = spsolve(A.tocsr(), rhs)
+    V_vec = spsolve(A, rhs)
     V_grid = np.full((n_layers, ny, nx), np.nan, dtype=np.float64)
     V_grid[net_mask] = V_vec
 
@@ -308,6 +334,9 @@ def solve_dc_ir_drop(
         "expected_iv_w": float(current_a * v_src_mean),
         "j_peak_amm2": float(j_vol_amm2[peak_idx]),
         "j_peak_index": (int(peak_idx[0]), int(peak_idx[1]), int(peak_idx[2])),
+        "vias_applied": vias_applied,
+        "pth_barrels_applied": pth_barrels_applied,
+        "overlap_cells_excluded": overlap_cells_excluded,
         "active_nodes": n_nodes,
         "solve_ms": dt_ms,
     }
@@ -413,11 +442,13 @@ def solve_thermal_2p5d(
     mcpcb_al_thick_m: float = 1.50e-3,
     k_al: float = K_AL,
     via_plating_m: float = VIA_PLATING_M,
+    pth_barrels: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Solve 2.5D steady-state thermal FVM for FR-4 (N-layer) or Aluminum MCPCB."""
     t0 = time.perf_counter()
     ny, nx = board_mask.shape
     vias_applied = 0
+    pth_barrels_applied = 0
     via_notice = ""
 
     if substrate == "aluminum_mcpcb":
@@ -499,33 +530,50 @@ def solve_thermal_2p5d(
         u, v = node_id[l][m], node_id[l + 1][m]
         _add_edges(u, v, np.full(len(u), g_vert_bg[l], dtype=np.float64))
 
-    # 3. Plated via vertical thermal barrels (FR-4 only)
-    if substrate == "fr4" and vias:
-        for via in vias:
-            ix, iy = via["ix"], via["iy"]
-            if not (0 <= ix < nx and 0 <= iy < ny) or not board_mask[iy, ix]:
-                continue
-            d_hole_m = via["hole_mm"] * 1e-3
-            area_barrel = math.pi * (d_hole_m + via_plating_m) * via_plating_m
-            v_layers = sorted(set(via.get("layer_indices", list(range(n_layers)))))
-            applied_any = False
-            for idx in range(len(v_layers) - 1):
-                l0, l1 = v_layers[idx], v_layers[idx + 1]
-                if 0 <= l0 < n_layers and 0 <= l1 < n_layers:
-                    u = node_id[l0, iy, ix]
-                    v = node_id[l1, iy, ix]
-                    if u >= 0 and v >= 0:
-                        dz = sum(eff_diel[l0:l1])
-                        if dz > 1e-9:
-                            g_via_th = k_cu * area_barrel / dz
-                            _add_edges(
-                                np.array([u], dtype=np.int32),
-                                np.array([v], dtype=np.int32),
-                                np.array([g_via_th], dtype=np.float64),
-                            )
-                            applied_any = True
-            if applied_any:
-                vias_applied += 1
+    # 3. Plated via & PTH pad vertical thermal barrels (FR-4 only)
+    if substrate == "fr4":
+        def _assemble_vertical_barrels(items: list[dict[str, Any]], default_is_pth: bool) -> tuple[int, int]:
+            n_via = 0
+            n_pth = 0
+            for barrel in items:
+                ix, iy = barrel["ix"], barrel["iy"]
+                if not (0 <= ix < nx and 0 <= iy < ny) or not board_mask[iy, ix]:
+                    continue
+                d_hole_m = barrel["hole_mm"] * 1e-3
+                area_barrel = math.pi * (d_hole_m + via_plating_m) * via_plating_m
+                v_layers = sorted(set(barrel.get("layer_indices", list(range(n_layers)))))
+                applied_any = False
+                for idx in range(len(v_layers) - 1):
+                    l0, l1 = v_layers[idx], v_layers[idx + 1]
+                    if 0 <= l0 < n_layers and 0 <= l1 < n_layers:
+                        u = node_id[l0, iy, ix]
+                        v = node_id[l1, iy, ix]
+                        if u >= 0 and v >= 0:
+                            dz = sum(eff_diel[l0:l1])
+                            if dz > 1e-9:
+                                g_via_th = k_cu * area_barrel / dz
+                                _add_edges(
+                                    np.array([u], dtype=np.int32),
+                                    np.array([v], dtype=np.int32),
+                                    np.array([g_via_th], dtype=np.float64),
+                                )
+                                applied_any = True
+                if applied_any:
+                    is_pth = default_is_pth or (barrel.get("kind") == "pth_pad")
+                    if is_pth:
+                        n_pth += 1
+                    else:
+                        n_via += 1
+            return n_via, n_pth
+
+        if vias:
+            nv, npth = _assemble_vertical_barrels(vias, default_is_pth=False)
+            vias_applied += nv
+            pth_barrels_applied += npth
+        if pth_barrels:
+            nv, npth = _assemble_vertical_barrels(pth_barrels, default_is_pth=True)
+            vias_applied += nv
+            pth_barrels_applied += npth
 
     # 4. Top/bottom natural convection + linearized radiation
     dA = grid_m * grid_m
@@ -574,6 +622,7 @@ def solve_thermal_2p5d(
         "q_out_w": q_out_total,
         "energy_balance_rel_err": abs(p_in_total - q_out_total) / max(p_in_total, 1e-12),
         "vias_applied": vias_applied,
+        "pth_barrels_applied": pth_barrels_applied,
         "via_notice": via_notice,
         "nodes": n_nodes,
         "solve_ms": dt_ms,
@@ -973,6 +1022,9 @@ def run_coupled_simulation(
                     "j_peak_amm2": round(ir["j_peak_amm2"], 2),
                     "bottleneck_mm": [round(float(grid.xs_mm[pix]), 3), round(float(grid.ys_mm[piy]), 3)],
                     "bottleneck_layer": grid.copper_layers[pl]["name"],
+                    "vias_applied": ir["vias_applied"],
+                    "pth_barrels_applied": ir["pth_barrels_applied"],
+                    "overlap_cells_excluded": ir["overlap_cells_excluded"],
                     "active_nodes": ir["active_nodes"],
                     "solve_ms": round(ir["solve_ms"], 2),
                     "connectivity": item["conn_info"],
@@ -1059,6 +1111,7 @@ def run_coupled_simulation(
             mcpcb_al_thick_m=float(cfg["mcpcb_al_thick_mm"]) * 1e-3,
             k_al=float(cfg["k_al_w_mk"]),
             via_plating_m=via_plating_m,
+            pth_barrels=grid.pth_barrels_grid,
         )
 
     # 3. Initial electro-thermal solve (at nominal sigma_20) + optional bidirectional sigma(T) iterations
@@ -1221,6 +1274,7 @@ def run_coupled_simulation(
             "total_convection_out_w": round(th["q_out_w"], 4),
             "energy_balance_rel_err": th["energy_balance_rel_err"],
             "vias_applied": th["vias_applied"],
+            "pth_barrels_applied": th["pth_barrels_applied"],
             "via_notice": th["via_notice"],
             "nodes": th["nodes"],
             "solve_ms": round(th["solve_ms"], 2),
