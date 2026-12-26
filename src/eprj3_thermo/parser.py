@@ -1231,7 +1231,7 @@ def build_board_grid(
         for li in v_layers:
             rasterize_segment_capsule(vx, vy, vx, vy, r, xs_mm, ys_mm, copper_mask[li], supercover=False)
 
-    # Via keepout mask: PROHIBIT VIA/ALL regions + NPTH mounting/slotted holes + slotted PTH holes
+    # Via keepout mask: PROHIBIT VIA/ALL regions + NPTH holes + ALL drilled PTH pads (round & slotted)
     keepout_via_mask = np.zeros((ny, nx), dtype=bool)
     for ko in board_data.get("keepouts", []):
         proh = [str(p).upper() for p in (ko.get("prohibit") or [])]
@@ -1239,14 +1239,17 @@ def build_board_grid(
             keepout_via_mask |= rasterize_polygon_evenodd(ko["rings_mm"], xs_mm, ys_mm)
     for hole in board_data.get("npth_holes", []):
         x0, y0, x1, y1, r = hole_capsule_mm(hole)
-        rasterize_segment_capsule(x0, y0, x1, y1, r, xs_mm, ys_mm, keepout_via_mask, supercover=False)
+        if r > 0.0:
+            rasterize_segment_capsule(x0, y0, x1, y1, r, xs_mm, ys_mm, keepout_via_mask, supercover=False)
     for pad in board_data.get("pads", []):
-        if pad.get("hole_is_slot") or (
-            pad.get("hole_width_mm") and pad.get("hole_height_mm")
-            and abs(float(pad["hole_width_mm"]) - float(pad["hole_height_mm"])) > 1e-3
+        if (
+            float(pad.get("plated_hole_mm") or 0.0) > 0.0
+            or float(pad.get("hole_width_mm") or 0.0) > 0.0
+            or float(pad.get("hole_height_mm") or 0.0) > 0.0
         ):
             x0, y0, x1, y1, r = hole_capsule_mm(pad)
-            rasterize_segment_capsule(x0, y0, x1, y1, r, xs_mm, ys_mm, keepout_via_mask, supercover=False)
+            if r > 0.0:
+                rasterize_segment_capsule(x0, y0, x1, y1, r, xs_mm, ys_mm, keepout_via_mask, supercover=False)
 
     copper_mask &= board_mask[None, :, :]
     cu_thick_m, diel_thick_m, layer_z_m = _extract_stackup_thicknesses(board_data, copper_oz_override)
