@@ -117,14 +117,19 @@ if (oldIds.length > 0) {
 }
 
 const afterDelVias = await eda.pcb_PrimitiveVia.getAll();
+const occupied = afterDelVias.map((e) => ({
+  net: e.getState_Net(),
+  x: e.getState_X(),
+  y: e.getState_Y(),
+}));
 const planned = __CLI__.args.vias || [];
 const created = [];
 let skippedDup = 0;
 for (const v of planned) {
-  const dup = afterDelVias.some(
+  const dup = occupied.some(
     (e) =>
-      e.getState_Net() === v.net &&
-      Math.hypot(e.getState_X() - v.x, e.getState_Y() - v.y) < 1.0
+      e.net === v.net &&
+      Math.hypot(e.x - v.x, e.y - v.y) < 1.0
   );
   if (dup) {
     skippedDup += 1;
@@ -141,14 +146,16 @@ for (const v of planned) {
   if (!via) {
     throw new Error(`Failed to create VIA on net '${v.net}' at (${v.x}, ${v.y}) mil`);
   }
-  created.push({
+  const entry = {
     id: via.getState_PrimitiveId(),
     net: via.getState_Net(),
     x: via.getState_X(),
     y: via.getState_Y(),
     holeDiameter: via.getState_HoleDiameter(),
     diameter: via.getState_Diameter(),
-  });
+  };
+  created.push(entry);
+  occupied.push({ net: entry.net, x: entry.x, y: entry.y });
 }
 
 const saved = await eda.pcb_Document.save();

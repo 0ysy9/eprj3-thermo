@@ -18,7 +18,7 @@ from eprj3_thermo.parser import load_board_physics
 from eprj3_thermo.report import generate_html_report, generate_markdown_report
 from eprj3_thermo.solver import get_default_sim_config as _default_sim_config
 from eprj3_thermo.solver import run_coupled_simulation
-from eprj3_thermo.writeback import writeback_thermal_vias
+from eprj3_thermo.writeback import MANIFEST_FILENAME, writeback_thermal_vias
 
 try:
     from mcp.server.mcpserver import MCPServer as _MCPServerClass  # mcp >= 2.0
@@ -165,8 +165,14 @@ def create_mcp_server() -> Any:
             force=force,
         )
 
+        should_eco_clear = bool(
+            execute_writeback
+            and output_copy_dir
+            and allow_existing_copy
+            and (Path(output_copy_dir) / MANIFEST_FILENAME).exists()
+        )
         wb_result: dict[str, Any] | None = None
-        if execute_writeback and plan["planned_count"] > 0:
+        if execute_writeback and (plan["planned_count"] > 0 or should_eco_clear):
             if not output_copy_dir:
                 raise ValueError("output_copy_dir is required when execute_writeback=True")
             wb_result = writeback_thermal_vias(

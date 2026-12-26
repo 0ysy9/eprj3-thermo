@@ -23,7 +23,7 @@ from eprj3_thermo.optimizer import evaluate_before_after, plan_thermal_vias
 from eprj3_thermo.parser import load_board_physics
 from eprj3_thermo.report import generate_html_report, generate_markdown_report
 from eprj3_thermo.solver import merge_sim_config, run_coupled_simulation
-from eprj3_thermo.writeback import writeback_thermal_vias
+from eprj3_thermo.writeback import MANIFEST_FILENAME, writeback_thermal_vias
 
 
 def _load_sim_config(args: argparse.Namespace) -> dict[str, Any]:
@@ -137,8 +137,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         force=args.force,
     )
 
+    should_eco_clear = bool(
+        args.writeback_dir
+        and args.allow_existing_copy
+        and (Path(args.writeback_dir) / MANIFEST_FILENAME).exists()
+    )
     wb_result = None
-    if args.writeback_dir and plan["planned_count"] > 0:
+    if args.writeback_dir and (plan["planned_count"] > 0 or should_eco_clear):
         wb_result = writeback_thermal_vias(
             source_project=args.input,
             output_dir=args.writeback_dir,
