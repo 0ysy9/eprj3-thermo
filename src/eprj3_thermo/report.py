@@ -12,12 +12,29 @@ Features:
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from eprj3_thermo.solver import CoupledSimulationResult
+
+
+def _sanitize_json_numbers(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None for strict RFC 8259 JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, np.floating):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_numbers(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_numbers(v) for v in obj]
+    return obj
 
 
 def _encode_grid_2d(arr: np.ndarray, decimals: int = 2) -> list[list[float | None]]:
@@ -238,6 +255,7 @@ def generate_html_report(
             "source_name": board_data.get("source_name", "unknown"),
             "bbox_mm": board_data["board"]["bbox_mm"],
             "outline_mm": board_data["board"]["outline_mm"],
+            "cutouts_mm": board_data["board"].get("cutouts_mm", []),
         },
         "grid": {
             "nx": before.grid.nx,
@@ -271,8 +289,9 @@ def generate_html_report(
         "writeback": writeback_result or {},
     }
 
+    payload_clean = _sanitize_json_numbers(payload)
     payload_json = (
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        json.dumps(payload_clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         .replace("&", "\\u0026")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
@@ -808,6 +827,27 @@ function render() {{
   }});
   ctx.closePath();
   ctx.stroke();
+
+  // Internal board cutouts (layer-11 slots / windows / mechanical openings)
+  if (DATA.board.cutouts_mm && DATA.board.cutouts_mm.length) {{
+    ctx.save();
+    ctx.strokeStyle = "#f59e0b";
+    ctx.fillStyle = "rgba(9,14,26,0.85)";
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([4, 3]);
+    for (const ring of DATA.board.cutouts_mm) {{
+      if (!ring || ring.length < 3) continue;
+      ctx.beginPath();
+      ring.forEach((pt, idx) => {{
+        const [px, py] = toPx(pt[0], pt[1]);
+        if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }});
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }}
+    ctx.restore();
+  }}
 
   // Current quiver arrows with 25-degree arrowheads on IR_J view
   if (currentView === "IR_J" && DATA.quiver.length) {{
