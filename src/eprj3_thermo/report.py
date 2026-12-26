@@ -34,13 +34,39 @@ def _encode_grid_2d(arr: np.ndarray, decimals: int = 2) -> list[list[float | Non
     return out
 
 
+def _select_ir_layer_index(sim: CoupledSimulationResult) -> int:
+    """Pick the copper layer index with the most active V_grid cells (breaking ties via bottleneck layer)."""
+    n_layers = sim.grid.n_layers
+    bottleneck_idx = -1
+    pns = sim.summary.get("power_nets") or []
+    if pns:
+        bname = pns[0].get("bottleneck_layer")
+        for idx, c in enumerate(sim.grid.copper_layers):
+            if c.get("name") == bname:
+                bottleneck_idx = idx
+                break
+
+    if sim.V_grid is not None:
+        counts = [int(np.isfinite(sim.V_grid[l]).sum()) for l in range(n_layers)]
+        max_c = max(counts) if counts else 0
+        if max_c > 0:
+            if bottleneck_idx >= 0 and counts[bottleneck_idx] == max_c:
+                return bottleneck_idx
+            return int(np.argmax(counts))
+
+    j_sums = [float(sim.J_vol_amm2[l].sum()) for l in range(n_layers)]
+    if j_sums and max(j_sums) > 0:
+        return int(np.argmax(j_sums))
+    return 0
+
+
 def _build_quiver_samples(
-    sim: CoupledSimulationResult, max_arrows: int = 260
+    sim: CoupledSimulationResult, layer_idx: int = 0, max_arrows: int = 260
 ) -> list[list[float]]:
-    """Sample representative top-layer current density vectors [x_mm, y_mm, jx, jy, j_amm2]."""
-    jx = sim.Jx[0]
-    jy = sim.Jy[0]
-    jvol = sim.J_vol_amm2[0]
+    """Sample representative current density vectors [x_mm, y_mm, jx, jy, j_amm2] on `layer_idx`."""
+    jx = sim.Jx[layer_idx]
+    jy = sim.Jy[layer_idx]
+    jvol = sim.J_vol_amm2[layer_idx]
     mag = np.hypot(jx, jy)
     max_m = float(mag.max())
     if max_m < 1e-9:
@@ -195,9 +221,11 @@ def generate_html_report(
     has_after = after is not None and after is not before
     after_eff = after if has_after else before
 
-    v_top_mv = None
+    ir_layer_idx = _select_ir_layer_index(before)
+    ir_layer_name = before.grid.copper_layers[ir_layer_idx]["name"]
+    v_ir_mv = None
     if before.V_grid is not None:
-        v_top_mv = _encode_grid_2d(before.V_grid[0] * 1e3, decimals=2)
+        v_ir_mv = _encode_grid_2d(before.V_grid[ir_layer_idx] * 1e3, decimals=2)
 
     payload = {
         "board": {
@@ -227,11 +255,12 @@ def generate_html_report(
             "T_top_after": _encode_grid_2d(after_eff.T_grid[0], 2),
             "T_bot_before": _encode_grid_2d(before.T_grid[-1], 2),
             "T_bot_after": _encode_grid_2d(after_eff.T_grid[-1], 2),
-            "V_top_mv": v_top_mv,
-            "J_top_amm2": _encode_grid_2d(before.J_vol_amm2[0], 2),
+            "V_ir_mv": v_ir_mv,
+            "J_ir_amm2": _encode_grid_2d(before.J_vol_amm2[ir_layer_idx], 2),
+            "ir_layer_name": ir_layer_name,
             "Bmag_uT": _encode_grid_2d(before.Bmag_uT, 2),
         },
-        "quiver": _build_quiver_samples(before),
+        "quiver": _build_quiver_samples(before, layer_idx=ir_layer_idx),
         "plan": plan or {},
         "writeback": writeback_result or {},
     }
@@ -653,8 +682,8 @@ function getViewSpec() {{
     return {{ gridA: DATA.fields.T_bot_before, gridB: DATA.fields.T_bot_after, xs: DATA.grid.xs_mm, ys: DATA.grid.ys_mm, lut: LUT_THERMAL, unit: "°C", canCompare: DATA.has_after }};
   }}
   if (currentView === "IR_J") {{
-    const g = DATA.fields.V_top_mv || DATA.fields.J_top_amm2;
-    const u = DATA.fields.V_top_mv ? "mV" : "A/mm²";
+    const g = DATA.fields.V_ir_mv || DATA.fields.J_ir_amm2;
+    const u = DATA.fields.V_ir_mv ? "mV" : "A/mm²";
     return {{ gridA: g, gridB: g, xs: DATA.grid.xs_mm, ys: DATA.grid.ys_mm, lut: LUT_ELEC, unit: u, canCompare: false }};
   }}
   return {{ gridA: DATA.fields.Bmag_uT, gridB: DATA.fields.Bmag_uT, xs: DATA.obs_grid.xs_mm, ys: DATA.obs_grid.ys_mm, lut: LUT_MAG, unit: "μT", canCompare: false }};
@@ -768,29 +797,51 @@ function render() {{
   ctx.closePath();
   ctx.stroke();
 
-  // Current quiver arrows on IR_J view
+  // Current quiver arrows with 25-degree arrowheads on IR_J view
   if (currentView === "IR_J" && DATA.quiver.length) {{
-    ctx.strokeStyle = "rgba(255,255,255,0.85)";
-    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = "rgba(255,255,255,0.88)";
+    ctx.lineWidth = 1.25;
     const arrowLen = Math.max(8, Math.min(18, drawW * 0.03));
+    const headLen = Math.max(3.5, arrowLen * 0.36);
+    const wingAngle = (25 * Math.PI) / 180;
     for (const [x, y, ux, uy] of DATA.quiver) {{
       const [px, py] = toPx(x, y);
       const ex = px + ux * arrowLen;
       const ey = py - uy * arrowLen;
+      const ang = Math.atan2(ey - py, ex - px);
       ctx.beginPath();
       ctx.moveTo(px, py);
       ctx.lineTo(ex, ey);
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(ex - headLen * Math.cos(ang - wingAngle), ey - headLen * Math.sin(ang - wingAngle));
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(ex - headLen * Math.cos(ang + wingAngle), ey - headLen * Math.sin(ang + wingAngle));
       ctx.stroke();
     }}
   }}
 
-  // Planned thermal vias overlay
+  // Active electrical layer corner badge on IR_J view
+  if (currentView === "IR_J" && DATA.fields.ir_layer_name) {{
+    const badgeTxt = `显示层：${{DATA.fields.ir_layer_name}}`;
+    ctx.font = "bold 12px sans-serif";
+    const tw = ctx.measureText(badgeTxt).width;
+    ctx.fillStyle = "rgba(15,23,42,0.88)";
+    ctx.fillRect(ox + 6, oy + 6, tw + 16, 22);
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(ox + 6, oy + 6, tw + 16, 22);
+    ctx.fillStyle = "#e0f2fe";
+    ctx.fillText(badgeTxt, ox + 14, oy + 21);
+  }}
+
+  // Planned thermal vias overlay (clipped to After side when Before/After comparison curtain is active)
   if (document.getElementById("chk-vias").checked && DATA.plan.planned_vias) {{
     ctx.strokeStyle = "#22c55e";
     ctx.fillStyle = "rgba(34,197,94,0.35)";
     ctx.lineWidth = 1.5;
     for (const v of DATA.plan.planned_vias) {{
       const [px, py] = toPx(v.center_mm[0], v.center_mm[1]);
+      if (spec.canCompare && px < splitX) continue;
       const rad = Math.max(3, (v.via_diameter_mm * 0.5 / bbox.width) * drawW);
       ctx.beginPath();
       ctx.arc(px, py, rad, 0, Math.PI * 2);
@@ -882,8 +933,8 @@ canvas.addEventListener("mousemove", (e) => {{
     const dv = vb - va;
     txt += `优化前: ${{va.toFixed(2)}} ${{spec.unit}} → 优化后: ${{vb.toFixed(2)}} ${{spec.unit}} (Δ = ${{dv >= 0 ? "+" : ""}}${{dv.toFixed(2)}} ${{spec.unit}})`;
   }} else if (currentView === "IR_J") {{
-    const jv = DATA.fields.J_top_amm2[iy][ix];
-    txt += `电势: ${{va.toFixed(2)}} ${{spec.unit}} · 电流密度: ${{jv !== null ? jv.toFixed(1) : "0.0"}} A/mm²`;
+    const jv = DATA.fields.J_ir_amm2[iy][ix];
+    txt += `[${{DATA.fields.ir_layer_name || "Top"}}] 电势: ${{va.toFixed(2)}} ${{spec.unit}} · 电流密度: ${{jv !== null ? jv.toFixed(1) : "0.0"}} A/mm²`;
   }} else {{
     txt += `数值: ${{va.toFixed(2)}} ${{spec.unit}}`;
   }}
@@ -895,7 +946,9 @@ document.querySelectorAll(".tab-btn").forEach(btn => {{
     document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     currentView = btn.dataset.view;
-    render();
+    document.querySelector('[data-view="IR_J"]').textContent = `DC 压降与电流密度 (${{DATA.fields.ir_layer_name || "Top"}})`;
+
+render();
   }});
 }});
 
@@ -903,12 +956,16 @@ const sliderEl = document.getElementById("compare-slider");
 sliderEl.addEventListener("input", () => {{
   sliderRatio = Number(sliderEl.value) / 100.0;
   document.getElementById("slider-pct").textContent = `${{sliderEl.value}}%`;
-  render();
+  document.querySelector('[data-view="IR_J"]').textContent = `DC 压降与电流密度 (${{DATA.fields.ir_layer_name || "Top"}})`;
+
+render();
 }});
 
 ["chk-copper", "chk-vias", "chk-markers"].forEach(id => {{
   document.getElementById(id).addEventListener("change", render);
 }});
+
+document.querySelector('[data-view="IR_J"]').textContent = `DC 压降与电流密度 (${{DATA.fields.ir_layer_name || "Top"}})`;
 
 render();
 </script>

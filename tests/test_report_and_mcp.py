@@ -112,6 +112,45 @@ def test_html_report_escapes_xss_and_special_net_names(tmp_path: Path) -> None:
     assert "\\u003cimg src=x onerror=alert(1)\\u003e" in html
 
 
+def test_html_report_ir_layer_autoselect_bottom_net_and_canvas_features(tmp_path: Path) -> None:
+    """Verify bottom-only power net selects Bottom Layer for IR_J view and renders arrowheads + via curtain."""
+    import re
+    from eprj3_thermo.parser import load_board_physics
+    from eprj3_thermo.report import generate_html_report
+    from eprj3_thermo.solver import run_coupled_simulation
+
+    bp = load_board_physics(CASE1 / "power_stage_2l.eprj3")
+    # Run DC IR-Drop purely on Bottom Layer (layer_id=2) GATE_DRV trace [12..30, y=16.5]
+    cfg = {
+        "substrate": "fr4",
+        "grid_mm": 0.5,
+        "b_field_grid_mm": 0.5,
+        "heat_sources": [{"name": "Q1", "power_w": 1.0, "region_mm": [20.0, 16.0, 28.0, 24.0], "layer_id": 1}],
+        "power_nets": [
+            {
+                "net": "GATE_DRV",
+                "current_a": 1.0,
+                "layer_id": 2,
+                "source_mm": [12.5, 16.5],
+                "sink_mm": [29.5, 16.5],
+            }
+        ],
+    }
+    res = run_coupled_simulation(bp, cfg)
+    html = generate_html_report(bp, res, output_path=tmp_path / "bottom_ir.html")
+
+    m = re.search(r"const DATA = (\{.*?\});\n", html)
+    assert m is not None
+    data = json.loads(m.group(1))
+    assert data["fields"]["ir_layer_name"] == "Bottom Layer"
+    assert any(v is not None for row in data["fields"]["V_ir_mv"] for v in row)
+    assert len(data["quiver"]) > 0
+    # Verify 25-degree arrowheads, active layer badge, and Before/After via curtain clipping
+    assert "wingAngle" in html
+    assert "显示层：" in html
+    assert "if (spec.canCompare && px < splitX) continue;" in html
+
+
 def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
     """Spawn the real stdio MCP server, perform initialize + tools/list + tools/call."""
     proc = subprocess.Popen(
@@ -154,16 +193,18 @@ def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
         # Send initialized notification
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-        # 2. List tools -> verify all 4 required deterministic tools exist
+        # 2. List tools -> verify all 4 required deterministic tools and key parameter parity exist
         send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         list_resp = recv()
-        tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-        assert tool_names == {
+        tools_by_name = {t["name"]: t for t in list_resp["result"]["tools"]}
+        assert set(tools_by_name.keys()) == {
             "parse_board_physics",
             "solve_electro_thermal_emi",
             "plan_and_writeback_vias",
             "get_default_sim_config",
         }
+        wb_props = tools_by_name["plan_and_writeback_vias"]["inputSchema"]["properties"]
+        assert {"hole_diameter_mm", "via_diameter_mm", "force"}.issubset(wb_props.keys())
 
         # 3. Call get_default_sim_config
         send(
