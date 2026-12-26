@@ -27,7 +27,7 @@
 
 ## 双层解耦架构
 
-1. **离线解析层（`eprj3_thermo.parser`）**：纯 Python + NumPy 离线解析 `.eprj3` / `.epcb2` / `.epro2`（遵循 V3 日志文档最大 `ticket` 最终一致性），提取板框（含 `POLY` 优先与层 11 `LINE`/`ARC`/`CIRCLE` 回退）、`LAYER_PHYS` 物理层叠、`LINE` / `ARC`、`PAD`（含底层封装局部 Y 镜像、无封装器件回退、跨多层金属化通孔焊盘铜筒及圆孔/腰形槽孔几何）、存活 `POUR` / `POURED`（自动滤除孤立 `POURED` 并处理 10 mil 像素缩放及描边）、`FILL` / `TEARDROP`、`REGION` 禁布区与 `VIA`（含盲埋孔起止层），输出标准解耦契约 `board_physics.json`；针对大电流网络提供**单网独立超覆盖栅格化（Supercover 4-连通保证）**。
+1. **离线解析层（`eprj3_thermo.parser`）**：纯 Python + NumPy 离线解析 `.eprj3` / `.epcb2` / `.epro2`（遵循 V3 日志文档最大 `ticket` 最终一致性），提取板框（含 `POLY` 优先、层 11 `LINE`/`ARC`/`CIRCLE` 回退及板内开槽/挖空 `cutouts_mm`）、`LAYER_PHYS` 物理层叠、`LINE` / `ARC`、`PAD`（含底层封装局部 Y 镜像、无封装器件回退、跨多层金属化通孔焊盘铜筒及圆孔/腰形槽孔几何）、存活 `POUR` / `POURED`（自动滤除孤立 `POURED` 并处理 10 mil 像素缩放及描边）、`FILL` / `TEARDROP`、`REGION` 禁布区与 `VIA`（含盲埋孔起止层），输出标准解耦契约 `board_physics.json`；针对大电流网络提供**单网独立超覆盖栅格化（Supercover 4-连通保证）**。
 2. **2.5D 物理场求解层（`eprj3_thermo.solver`）**：纯 NumPy / SciPy 稀疏求解器，吃 `board_physics.json` + `sim_config.json`：
    - **DC IR-Drop**：基于向量化 COO/CSR 边界装配求解跨层铜皮、镀铜过孔与多层 PTH 焊盘铜筒的电流分布与焦耳热（源/汇重叠防电流丢失，严格满足能量守恒 $P_{\text{Joule}} = I \cdot V$）。
    - **2.5D 稳态热场**：叠加器件功耗与焦耳热，计入普通过孔（`vias_applied`）与跨层 PTH 焊盘铜筒（`pth_barrels_applied`）垂直导热，支持 `fr4` 与 `aluminum_mcpcb`，能量守恒相对误差 $< 10^{-11}$。
