@@ -42,6 +42,8 @@ def _load_sim_config(args: argparse.Namespace) -> dict[str, Any]:
         cfg["z_mm"] = args.z_mm
     if getattr(args, "t_amb", None) is not None:
         cfg["t_amb_c"] = args.t_amb
+    if getattr(args, "temp_dependent_cu", False):
+        cfg["temp_dependent_cu"] = True
     return merge_sim_config(cfg)
 
 
@@ -230,6 +232,12 @@ def _add_sim_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--b-grid-mm", type=float, default=None)
     p.add_argument("--z-mm", type=float, default=None)
     p.add_argument("--t-amb", type=float, default=None)
+    p.add_argument(
+        "--temp-dependent-cu",
+        action="store_true",
+        default=False,
+        help="Enable bidirectional temperature-dependent copper conductivity coupling",
+    )
 
 
 def _add_opt_flags(p: argparse.ArgumentParser) -> None:
