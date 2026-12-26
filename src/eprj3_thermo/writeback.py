@@ -207,23 +207,36 @@ def writeback_thermal_vias(
     src_path = Path(source_project).resolve()
     src_dir = src_path.parent if src_path.is_file() else src_path
     out_dir = Path(output_dir).resolve()
+    manifest_path = out_dir / MANIFEST_FILENAME
 
-    if out_dir == src_dir and not allow_existing_copy:
-        raise ValueError(
-            "Refusing to mutate source project directory in-place. "
-            "Provide a distinct output_dir (or pass allow_existing_copy=True for ECO round-2 on an existing copy)."
-        )
-
-    if out_dir != src_dir:
+    if out_dir == src_dir:
+        if not (allow_existing_copy and manifest_path.exists()):
+            raise ValueError(
+                "Refusing to mutate source project directory in-place. "
+                "Provide a distinct output_dir (or pass allow_existing_copy=True on a managed copy "
+                f"containing {MANIFEST_FILENAME})."
+            )
+    else:
+        if src_dir.is_relative_to(out_dir) or out_dir.is_relative_to(src_dir):
+            raise ValueError(
+                "Refusing overlapping source/output directories (parent or child path containment detected)."
+            )
         if not out_dir.exists():
             shutil.copytree(src_dir, out_dir)
         elif not allow_existing_copy:
-            # Fresh clean copy if caller is starting round 1 into a reusable directory
-            shutil.rmtree(out_dir)
-            shutil.copytree(src_dir, out_dir)
+            if any(out_dir.iterdir()):
+                if not manifest_path.exists():
+                    raise ValueError(
+                        f"Refusing to overwrite non-empty directory without {MANIFEST_FILENAME} manifest. "
+                        "Provide a new or empty output_dir."
+                    )
+                shutil.rmtree(out_dir)
+                shutil.copytree(src_dir, out_dir)
+            else:
+                out_dir.rmdir()
+                shutil.copytree(src_dir, out_dir)
 
     eprj3_file, epcb2_file = _find_eprj3_and_epcb2(out_dir)
-    manifest_path = out_dir / MANIFEST_FILENAME
 
     # Load previous ECO manifest if present (enables clean delete-old / create-new replacement)
     previous_manifest: dict[str, Any] = {}

@@ -121,6 +121,20 @@ def generate_markdown_report(
         f"| 近场峰值磁通密度 $|\\mathbf{{B}}|$ (`z={mag['z_mm']} mm`) | `{mag['peak_B_uT']:.2f} μT`（热点 `{mag['peak_B_mm']}` mm） | — | — |"
     )
 
+    et = s.get("electro_thermal_coupling") or {}
+    if et.get("enabled"):
+        conv_cn = "已收敛" if et.get("converged") else "达到最大迭代次数"
+        lines.extend(
+            [
+                "",
+                "### 双向电热耦合（铜电导率温度修正）",
+                "",
+                f"- 温度系数 $\\alpha = {et.get('cu_alpha_per_k', 0.00393)}\\ \\text{{K}}^{{-1}}$，迭代 `{et.get('iterations', 0)}` 轮（**{conv_cn}**）",
+                f"- 顶层峰值温度：`{et.get('initial_T_top_max_c', 0.0):.2f} °C` → `{et.get('final_T_top_max_c', 0.0):.2f} °C`（`{et.get('delta_T_top_c', 0.0):+.2f} °C`）",
+                f"- 主电源网 DC 压降：`{et.get('initial_ir_drop_mv', 0.0):.3f} mV` → `{et.get('final_ir_drop_mv', 0.0):.3f} mV`（`{et.get('delta_ir_drop_mv', 0.0):+.3f} mV`）",
+            ]
+        )
+
     if s["power_nets"]:
         lines.extend(
             [
@@ -222,7 +236,14 @@ def generate_html_report(
         "writeback": writeback_result or {},
     }
 
-    payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    payload_json = (
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -466,6 +487,15 @@ def generate_html_report(
 <script>
 const DATA = {payload_json};
 
+function escHtml(v) {{
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}}
+
 // Inferno-like perceptual color map [0..1] -> [r,g,b]
 const LUT_THERMAL = [
   [0.00, 15, 23, 66],
@@ -518,7 +548,7 @@ const bc = sb.boundary_conditions;
 // Header & disclaimer
 const subLabel = sb.substrate === "aluminum_mcpcb" ? "单面铝基板 MCPCB" : "FR-4 玻纤板";
 document.getElementById("title-hdr").innerHTML =
-  `eprj3-thermo · ${{DATA.board.source_name}} <span class="badge ${{sb.substrate === "aluminum_mcpcb" ? "mcpcb" : ""}}">${{subLabel}}</span>`;
+  `eprj3-thermo · ${{escHtml(DATA.board.source_name)}} <span class="badge ${{sb.substrate === "aluminum_mcpcb" ? "mcpcb" : ""}}">${{escHtml(subLabel)}}</span>`;
 document.getElementById("meta-hdr").textContent =
   `尺寸 ${{DATA.board.bbox_mm.width.toFixed(1)}}×${{DATA.board.bbox_mm.height.toFixed(1)}} mm · 热/电网格 ${{sb.grid_mm}} mm · 磁观测 ${{sb.b_field_grid_mm}} mm`;
 document.getElementById("disclaimer-bar").textContent = "物理建模口径声明：" + bc.scope_disclaimer;
@@ -530,52 +560,59 @@ const kpis = [
   {{
     label: "顶层峰值温度",
     val: `${{sa.thermal.T_top_max_c.toFixed(2)}} °C`,
-    sub: DATA.has_after
+    subHtml: DATA.has_after
       ? `基线 ${{sb.thermal.T_top_max_c.toFixed(2)}} °C (<span class="delta-good">${{dtTop >= 0 ? "+" : ""}}${{dtTop.toFixed(2)}} °C</span>)`
       : `相对环境温升 +${{sb.thermal.delta_T_top_c.toFixed(2)}} °C`
   }},
   {{
     label: "底层峰值温度",
     val: `${{sa.thermal.T_bot_max_c.toFixed(2)}} °C`,
-    sub: DATA.has_after ? `基线 ${{sb.thermal.T_bot_max_c.toFixed(2)}} °C` : `均值 ${{sb.thermal.T_bot_mean_c.toFixed(2)}} °C`
+    subHtml: DATA.has_after ? `基线 ${{sb.thermal.T_bot_max_c.toFixed(2)}} °C` : `均值 ${{sb.thermal.T_bot_mean_c.toFixed(2)}} °C`
   }},
   {{
     label: "DC 压降 / 峰值电流密度",
     val: pn0 ? `${{pn0.ir_drop_mv.toFixed(2)}} mV` : "未配置电源网",
-    sub: pn0 ? `${{pn0.net}} (${{pn0.current_a}} A) · 峰值 ${{pn0.j_peak_amm2.toFixed(1)}} A/mm²` : "—"
+    subHtml: pn0 ? `${{escHtml(pn0.net)}} (${{pn0.current_a}} A) · 峰值 ${{pn0.j_peak_amm2.toFixed(1)}} A/mm²` : "—"
   }},
   {{
     label: `近场峰值 |B| (z=${{sb.magnetic_near_field.z_mm}} mm)`,
     val: `${{sb.magnetic_near_field.peak_B_uT.toFixed(2)}} μT`,
-    sub: `热点 (${{sb.magnetic_near_field.peak_B_mm[0]}}, ${{sb.magnetic_near_field.peak_B_mm[1]}}) mm`
+    subHtml: `热点 (${{sb.magnetic_near_field.peak_B_mm[0]}}, ${{sb.magnetic_near_field.peak_B_mm[1]}}) mm`
   }},
   {{
     label: "规划散热过孔 / EMI 跨分割",
     val: `${{(DATA.plan.planned_count || 0)}} 孔 / ${{sb.emi_split_plane.crossing_count || 0}} 处`,
-    sub: DATA.plan.status ? `状态: ${{DATA.plan.status}}` : "只读求解模式"
+    subHtml: DATA.plan.status ? `状态: ${{escHtml(DATA.plan.status)}}` : "只读求解模式"
   }}
 ];
 document.getElementById("kpi-grid").innerHTML = kpis.map(k =>
-  `<div class="kpi"><div class="label">${{k.label}}</div><div class="val">${{k.val}}</div><div class="sub">${{k.sub}}</div></div>`
+  `<div class="kpi"><div class="label">${{escHtml(k.label)}}</div><div class="val">${{escHtml(k.val)}}</div><div class="sub">${{k.subHtml}}</div></div>`
 ).join("");
 
 // Right panel info
 const planMsg = DATA.plan.message || sb.thermal.via_notice || "当前为单次物理场求解模式（未执行自动打孔规划）。";
 const isWarn = DATA.plan.status === "skipped_mcpcb" || DATA.plan.status === "skipped_no_safe_space";
-let planHtml = `<div class="notice ${{isWarn ? "warn" : ""}}">${{planMsg}}</div>`;
+let planHtml = `<div class="notice ${{isWarn ? "warn" : ""}}">${{escHtml(planMsg)}}</div>`;
 if (DATA.plan.recommendations && DATA.plan.recommendations.length) {{
   planHtml += `<ul style="margin:0 0 10px 18px;padding:0;font-size:12.5px;color:#cbd5e1;">` +
-    DATA.plan.recommendations.map(r => `<li>${{r}}</li>`).join("") + `</ul>`;
+    DATA.plan.recommendations.map(r => `<li>${{escHtml(r)}}</li>`).join("") + `</ul>`;
+}}
+const et = sb.electro_thermal_coupling;
+if (et && et.enabled) {{
+  const convTxt = et.converged ? "已收敛" : "达到最大迭代";
+  planHtml += `<div class="notice">双向电热耦合（α=${{escHtml(et.cu_alpha_per_k)}} K⁻¹）：迭代 <b>${{escHtml(et.iterations)}}</b> 轮（${{escHtml(convTxt)}}），` +
+    `峰值温度 ${{escHtml(et.initial_T_top_max_c)}} → ${{escHtml(et.final_T_top_max_c)}} °C（${{et.delta_T_top_c >= 0 ? "+" : ""}}${{escHtml(et.delta_T_top_c)}} °C），` +
+    `主网压降 ${{escHtml(et.initial_ir_drop_mv)}} → ${{escHtml(et.final_ir_drop_mv)}} mV（${{et.delta_ir_drop_mv >= 0 ? "+" : ""}}${{escHtml(et.delta_ir_drop_mv)}} mV）</div>`;
 }}
 if (DATA.writeback && DATA.writeback.status) {{
-  planHtml += `<div class="notice">CLI 回写状态：<b>${{DATA.writeback.status}}</b>（ECO 第 ${{DATA.writeback.eco_round || 1}} 轮，删除 ${{DATA.writeback.deleted_count || 0}} / 新建 ${{DATA.writeback.created_count || 0}}，重开核验=${{DATA.writeback.verified_reopen}}，残留会话=${{DATA.writeback.residual_active_sessions}}）</div>`;
+  planHtml += `<div class="notice">CLI 回写状态：<b>${{escHtml(DATA.writeback.status)}}</b>（ECO 第 ${{escHtml(DATA.writeback.eco_round || 1)}} 轮，删除 ${{escHtml(DATA.writeback.deleted_count || 0)}} / 新建 ${{escHtml(DATA.writeback.created_count || 0)}}，重开核验=${{escHtml(DATA.writeback.verified_reopen)}}，残留会话=${{escHtml(DATA.writeback.residual_active_sessions)}}）</div>`;
 }}
 document.getElementById("plan-box").innerHTML = planHtml;
 
 if (sb.power_nets && sb.power_nets.length) {{
   document.getElementById("power-net-box").innerHTML = `<table>
     <tr><th>网络</th><th>电流</th><th>压降</th><th>焦耳热</th><th>峰值 J</th></tr>` +
-    sb.power_nets.map(p => `<tr><td>${{p.net}}</td><td>${{p.current_a}} A</td><td>${{p.ir_drop_mv}} mV</td><td>${{p.joule_power_mw}} mW</td><td>${{p.j_peak_amm2}} A/mm²</td></tr>`).join("") +
+    sb.power_nets.map(p => `<tr><td>${{escHtml(p.net)}}</td><td>${{escHtml(p.current_a)}} A</td><td>${{escHtml(p.ir_drop_mv)}} mV</td><td>${{escHtml(p.joule_power_mw)}} mW</td><td>${{escHtml(p.j_peak_amm2)}} A/mm²</td></tr>`).join("") +
     `</table>`;
 }} else {{
   document.getElementById("power-net-box").innerHTML = `<p style="font-size:12.5px;color:#94a3b8;margin:0 0 10px;">无已配置的大电流电源网络。</p>`;
@@ -585,22 +622,23 @@ const emi = sb.emi_split_plane;
 if (emi.crossings && emi.crossings.length) {{
   document.getElementById("emi-box").innerHTML = `<table>
     <tr><th>网络</th><th>走线层</th><th>跨缝坐标 (mm)</th><th>缝长</th></tr>` +
-    emi.crossings.slice(0, 8).map(c => `<tr><td>${{c.net}}</td><td>${{c.signal_layer}}</td><td>(${{c.crossing_mm[0]}}, ${{c.crossing_mm[1]}})</td><td>${{c.gap_length_mm}} mm</td></tr>`).join("") +
+    emi.crossings.slice(0, 8).map(c => `<tr><td>${{escHtml(c.net)}}</td><td>${{escHtml(c.signal_layer)}}</td><td>(${{escHtml(c.crossing_mm[0])}}, ${{escHtml(c.crossing_mm[1])}})</td><td>${{escHtml(c.gap_length_mm)}} mm</td></tr>`).join("") +
     `</table>`;
 }} else {{
-  document.getElementById("emi-box").innerHTML = `<p style="font-size:12.5px;color:#22c55e;margin:0 0 10px;">未检出跨参考平面（${{emi.reference_net || "自动"}}）分割走线。</p>`;
+  document.getElementById("emi-box").innerHTML = `<p style="font-size:12.5px;color:#22c55e;margin:0 0 10px;">未检出跨参考平面（${{escHtml(emi.reference_net || "自动")}}）分割走线。</p>`;
 }}
 
 const bcRows = [
   ["环境温度", `${{bc.t_amb_c}} °C`],
   ["顶/底对流换热系数", `${{bc.h_top_w_m2k}} / ${{bc.h_bot_w_m2k}} W/(m²·K)`],
   ["铜电导率 / 导热率", `${{bc.sigma_cu_s_m.toExponential(2)}} S/m · ${{bc.k_cu_w_mk}} W/(m·K)`],
+  ["铜电导率温度修正", bc.temp_dependent_cu ? `开启 (α=${{bc.cu_alpha_per_k}} K⁻¹)` : "关闭 (20 °C 恒定)"],
   ["FR-4 导热 (XY / Z)", `${{bc.k_fr4_xy_w_mk}} / ${{bc.k_fr4_z_w_mk}} W/(m·K)`],
   ["铝基板介质 / 铝基", `${{bc.mcpcb_diel_thick_mm}} mm (${{bc.mcpcb_diel_k_w_mk}} W/m·K) · ${{bc.mcpcb_al_thick_mm}} mm Al`],
   ["过孔镀铜壁厚", `${{bc.via_plating_um}} μm`],
   ["能量守恒误差", `${{sb.thermal.energy_balance_rel_err.toExponential(2)}}`]
 ];
-document.getElementById("bc-table").innerHTML = bcRows.map(([k, v]) => `<tr><th>${{k}}</th><td>${{v}}</td></tr>`).join("");
+document.getElementById("bc-table").innerHTML = bcRows.map(([k, v]) => `<tr><th>${{escHtml(k)}}</th><td>${{escHtml(v)}}</td></tr>`).join("");
 
 // Canvas rendering
 const canvas = document.getElementById("field-canvas");

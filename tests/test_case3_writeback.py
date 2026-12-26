@@ -62,10 +62,39 @@ def test_case3a_obstacle_full_hotspot_safe_skip_offline() -> None:
     assert plan["blocked_by_obstacles_cells"] > 0
 
 
-def test_case3b_writeback_refuses_in_place_mutation() -> None:
-    src = ROOT / "fixtures" / "power_stage_2l"
+def test_case3b_writeback_safety_guards(tmp_path: Path) -> None:
+    """Verify writeback blocks in-place without manifest, parent/child containment, and non-empty unrelated dirs."""
+    src = tmp_path / "src_proj"
+    (src / "pcb").mkdir(parents=True)
+    (src / "demo.eprj3").write_text("{}\n", encoding="utf-8")
+    (src / "pcb" / "PCB1.epcb2").write_text("", encoding="utf-8")
+
+    # 1. In-place mutation without allow_existing_copy -> refused
     with pytest.raises(ValueError, match="Refusing to mutate source project"):
         writeback_thermal_vias(src, src, planned_vias=[], verify_reopen=False, allow_existing_copy=False)
+
+    # 2. In-place mutation with allow_existing_copy=True BUT missing manifest -> refused
+    with pytest.raises(ValueError, match="Refusing to mutate source project"):
+        writeback_thermal_vias(src, src, planned_vias=[], verify_reopen=False, allow_existing_copy=True)
+
+    # 3. Parent directory containment (output_dir is ancestor of src_dir) -> refused & src preserved
+    with pytest.raises(ValueError, match="overlapping source/output directories"):
+        writeback_thermal_vias(src, tmp_path, planned_vias=[], verify_reopen=False, allow_existing_copy=False)
+    assert (src / "demo.eprj3").exists()
+
+    # 4. Child directory containment (output_dir is inside src_dir) -> refused
+    with pytest.raises(ValueError, match="overlapping source/output directories"):
+        writeback_thermal_vias(src, src / "nested_copy", planned_vias=[], verify_reopen=False, allow_existing_copy=False)
+    assert not (src / "nested_copy").exists()
+
+    # 5. Non-empty unrelated output directory without manifest -> refused & user files NOT deleted
+    unrelated = tmp_path / "user_docs"
+    unrelated.mkdir()
+    sentinel = unrelated / "important.txt"
+    sentinel.write_text("do not delete", encoding="utf-8")
+    with pytest.raises(ValueError, match="Refusing to overwrite non-empty directory"):
+        writeback_thermal_vias(src, unrelated, planned_vias=[], verify_reopen=False, allow_existing_copy=False)
+    assert sentinel.exists() and sentinel.read_text(encoding="utf-8") == "do not delete"
 
 
 @pytest.mark.skipif(

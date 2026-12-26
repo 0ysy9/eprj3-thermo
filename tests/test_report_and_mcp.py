@@ -47,6 +47,71 @@ def test_cli_run_generates_zero_cdn_chinese_html_and_markdown(tmp_path: Path) ->
     assert "DC IR-Drop" in md
 
 
+def test_cli_temp_dependent_cu_flag_and_report_rendering(tmp_path: Path) -> None:
+    out_dir = tmp_path / "case1_td"
+    rc = cli_main(
+        [
+            "solve",
+            str(CASE1 / "power_stage_2l.eprj3"),
+            "--config",
+            str(CASE1 / "sim_config_fr4.json"),
+            "--temp-dependent-cu",
+            "-o",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["electro_thermal_coupling"]["enabled"] is True
+    assert summary["electro_thermal_coupling"]["iterations"] >= 1
+    assert "max_grid_delta_c" in summary["electro_thermal_coupling"]["history"][-1]
+
+    md = (out_dir / "report.md").read_text(encoding="utf-8")
+    assert "双向电热耦合（铜电导率温度修正）" in md
+    html = (out_dir / "thermal_emi_report.html").read_text(encoding="utf-8")
+    assert "双向电热耦合" in html
+
+
+def test_html_report_escapes_xss_and_special_net_names(tmp_path: Path) -> None:
+    """Verify board/net names containing <0>, &, and XSS payloads are safely escaped in HTML output."""
+    import copy
+    from eprj3_thermo.parser import load_board_physics
+    from eprj3_thermo.report import generate_html_report
+    from eprj3_thermo.solver import run_coupled_simulation
+
+    bp = copy.deepcopy(load_board_physics(CASE1 / "power_stage_2l.eprj3"))
+    xss_name = 'board_<0>&<img src=x onerror=alert(1)>'
+    xss_net = 'PWR<0>&<img src=x onerror=alert(1)>'
+    bp["source_name"] = xss_name
+    bp["nets"] = [xss_net if n == "PWR_DRAIN" else n for n in bp["nets"]]
+    for coll in ("tracks", "pads", "pours", "vias"):
+        for item in bp[coll]:
+            if item.get("net") == "PWR_DRAIN":
+                item["net"] = xss_net
+
+    cfg = json.loads((CASE1 / "sim_config_fr4.json").read_text(encoding="utf-8"))
+    cfg["emi_ref_net"] = xss_net
+    cfg["power_nets"][0]["net"] = xss_net
+    res = run_coupled_simulation(bp, cfg)
+    out_html = tmp_path / "xss_safe.html"
+    html = generate_html_report(
+        bp,
+        res,
+        plan={"status": "planned", "planned_count": 0, "message": xss_name, "recommendations": [xss_net]},
+        output_path=out_html,
+    )
+
+    # No raw unescaped <img> tag or script-breaking sequence anywhere in generated HTML
+    assert "<img src=x" not in html
+    assert "function escHtml(" in html
+    assert "escHtml(DATA.board.source_name)" in html
+    assert "escHtml(p.net)" in html
+    assert "escHtml(c.net)" in html
+    assert "escHtml(planMsg)" in html
+    # Escaped JSON literal safely encodes < and > as \u003c / \u003e
+    assert "\\u003cimg src=x onerror=alert(1)\\u003e" in html
+
+
 def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
     """Spawn the real stdio MCP server, perform initialize + tools/list + tools/call."""
     proc = subprocess.Popen(
