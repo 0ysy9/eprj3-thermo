@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from scipy import sparse
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import splu, spsolve
 
 from eprj3_thermo.parser import (
     BoardGrid,
@@ -121,6 +122,153 @@ def merge_sim_config(user_cfg: dict[str, Any] | None) -> dict[str, Any]:
                 cfg[k] = copy.deepcopy(v)
     _validate_sim_config(cfg)
     return cfg
+
+
+def infer_default_heat_sources(
+    board_data: dict[str, Any],
+    default_power_w: float = 1.5,
+    max_sources: int = 2,
+) -> list[dict[str, Any]]:
+    """Heuristically infer 1-2 default heat sources when sim_config has no heat_sources.
+
+    Prioritizes power/active designators (Q*, U*, IC*, D*, L*) and largest total pad footprint area.
+    Only intended for explicit opt-in use (e.g. CLI `--auto-heat`).
+    """
+    if not math.isfinite(float(default_power_w)) or float(default_power_w) <= 0.0:
+        raise ValueError(f"default_power_w must be > 0, got {default_power_w!r}")
+    max_sources = max(1, int(max_sources))
+
+    def _poly_area_mm2(poly: list[list[float]]) -> float:
+        if len(poly) < 3:
+            return 0.0
+        a = 0.0
+        for i in range(len(poly)):
+            x0, y0 = float(poly[i][0]), float(poly[i][1])
+            x1, y1 = float(poly[(i + 1) % len(poly)][0]), float(poly[(i + 1) % len(poly)][1])
+            a += x0 * y1 - x1 * y0
+        return abs(0.5 * a)
+
+    pads_by_comp: dict[str, list[dict[str, Any]]] = {}
+    for pad in board_data.get("pads", []):
+        desig = pad.get("component")
+        if desig:
+            pads_by_comp.setdefault(str(desig), []).append(pad)
+
+    copper_ids = [int(c["layer_id"]) for c in board_data.get("copper_layers", [])]
+    top_lid = copper_ids[0] if copper_ids else 1
+
+    candidates: list[dict[str, Any]] = []
+    for comp in board_data.get("components", []):
+        desig = str(comp.get("designator") or "").strip()
+        du = desig.upper()
+        if re.match(r"^(Q|U|IC)\d*", du):
+            tier = 3
+        elif re.match(r"^(D|L)\d*", du):
+            tier = 2
+        else:
+            tier = 1
+        cpads = pads_by_comp.get(desig, [])
+        total_area = 0.0
+        xs: list[float] = []
+        ys: list[float] = []
+        for p in cpads:
+            poly = p.get("polygon_mm") or []
+            area = _poly_area_mm2(poly)
+            total_area += area if area > 0.0 else 0.8
+            if poly:
+                for pt in poly:
+                    xs.append(float(pt[0]))
+                    ys.append(float(pt[1]))
+            elif p.get("center_mm"):
+                xs.append(float(p["center_mm"][0]))
+                ys.append(float(p["center_mm"][1]))
+        if xs and ys:
+            cx, cy = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
+            w_mm = max(4.0, min(14.0, (max(xs) - min(xs)) + 1.0))
+            h_mm = max(4.0, min(14.0, (max(ys) - min(ys)) + 1.0))
+        else:
+            cx, cy = float(comp["center_mm"][0]), float(comp["center_mm"][1])
+            w_mm, h_mm = 5.0, 5.0
+        lid = int(comp.get("layer_id", top_lid))
+        if lid not in copper_ids:
+            lid = top_lid
+        candidates.append(
+            {
+                "designator": desig or "COMP",
+                "tier": tier,
+                "area_mm2": total_area,
+                "pad_count": len(cpads),
+                "center_mm": [round(cx, 3), round(cy, 3)],
+                "size_mm": [round(w_mm, 2), round(h_mm, 2)],
+                "layer_id": lid,
+            }
+        )
+
+    if candidates:
+        candidates.sort(
+            key=lambda c: (c["tier"], c["area_mm2"], c["pad_count"], c["designator"]),
+            reverse=True,
+        )
+        chosen = [candidates[0]]
+        if max_sources >= 2 and len(candidates) >= 2:
+            c2 = candidates[1]
+            if c2["tier"] >= 2 or c2["area_mm2"] >= 0.25 * max(candidates[0]["area_mm2"], 1e-6):
+                chosen.append(c2)
+        if len(chosen) == 1:
+            weights = [1.0]
+        else:
+            w1 = max(chosen[0]["area_mm2"], 1.0) * (1.5 if chosen[0]["tier"] > chosen[1]["tier"] else 1.0)
+            w2 = max(chosen[1]["area_mm2"], 1.0)
+            s = w1 + w2
+            weights = [w1 / s, w2 / s]
+        out: list[dict[str, Any]] = []
+        rem = float(default_power_w)
+        for idx, (c, wt) in enumerate(zip(chosen, weights)):
+            pwr = round(float(default_power_w) * wt, 4) if idx < len(chosen) - 1 else round(rem, 4)
+            rem -= pwr
+            out.append(
+                {
+                    "name": f"{c['designator']}_AUTO",
+                    "designator": c["designator"],
+                    "power_w": pwr,
+                    "center_mm": c["center_mm"],
+                    "size_mm": c["size_mm"],
+                    "layer_id": c["layer_id"],
+                    "auto_inferred": True,
+                }
+            )
+        return out
+
+    # Fallback when board has no component records: pick largest pad or board bbox center
+    all_pads = board_data.get("pads", [])
+    if all_pads:
+        best_pad = max(all_pads, key=lambda p: _poly_area_mm2(p.get("polygon_mm") or []))
+        cx, cy = float(best_pad["center_mm"][0]), float(best_pad["center_mm"][1])
+        lid = int(best_pad["layers"][0]) if best_pad.get("layers") else top_lid
+        return [
+            {
+                "name": "AUTO_PAD_HEAT",
+                "power_w": round(float(default_power_w), 4),
+                "center_mm": [round(cx, 3), round(cy, 3)],
+                "size_mm": [5.0, 5.0],
+                "layer_id": lid,
+                "auto_inferred": True,
+            }
+        ]
+
+    bbox = board_data["board"]["bbox_mm"]
+    cx = 0.5 * (float(bbox["xmin"]) + float(bbox["xmax"]))
+    cy = 0.5 * (float(bbox["ymin"]) + float(bbox["ymax"]))
+    return [
+        {
+            "name": "AUTO_BOARD_HEAT",
+            "power_w": round(float(default_power_w), 4),
+            "center_mm": [round(cx, 3), round(cy, 3)],
+            "size_mm": [round(min(6.0, 0.25 * float(bbox["width"])), 2), round(min(6.0, 0.25 * float(bbox["height"])), 2)],
+            "layer_id": top_lid,
+            "auto_inferred": True,
+        }
+    ]
 
 
 @dataclass

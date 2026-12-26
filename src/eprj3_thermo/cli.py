@@ -19,14 +19,23 @@ from pathlib import Path
 from typing import Any
 
 from eprj3_thermo import __version__
-from eprj3_thermo.optimizer import evaluate_before_after, plan_thermal_vias
+from eprj3_thermo.optimizer import (
+    evaluate_before_after,
+    generate_sweep_markdown,
+    plan_thermal_vias,
+    run_design_sweep,
+)
 from eprj3_thermo.parser import load_board_physics
 from eprj3_thermo.report import generate_html_report, generate_markdown_report
-from eprj3_thermo.solver import merge_sim_config, run_coupled_simulation
+from eprj3_thermo.solver import (
+    infer_default_heat_sources,
+    merge_sim_config,
+    run_coupled_simulation,
+)
 from eprj3_thermo.writeback import MANIFEST_FILENAME, writeback_thermal_vias
 
 
-def _load_sim_config(args: argparse.Namespace) -> dict[str, Any]:
+def _load_sim_config(args: argparse.Namespace, board_data: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg: dict[str, Any] = {}
     if getattr(args, "config", None):
         cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -44,6 +53,10 @@ def _load_sim_config(args: argparse.Namespace) -> dict[str, Any]:
         cfg["t_amb_c"] = args.t_amb
     if getattr(args, "temp_dependent_cu", False):
         cfg["temp_dependent_cu"] = True
+    if getattr(args, "auto_heat", False) and board_data is not None and not cfg.get("heat_sources"):
+        cfg["heat_sources"] = infer_default_heat_sources(
+            board_data, default_power_w=float(getattr(args, "auto_heat_w", 1.5))
+        )
     return merge_sim_config(cfg)
 
 
@@ -65,7 +78,7 @@ def _cmd_parse(args: argparse.Namespace) -> int:
 
 def _cmd_solve(args: argparse.Namespace) -> int:
     bp = load_board_physics(args.input)
-    cfg = _load_sim_config(args)
+    cfg = _load_sim_config(args, board_data=bp)
     res = run_coupled_simulation(bp, cfg)
     if args.out_dir:
         out = Path(args.out_dir)
@@ -81,7 +94,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
 
 def _cmd_optimize(args: argparse.Namespace) -> int:
     bp = load_board_physics(args.input)
-    cfg = _load_sim_config(args)
+    cfg = _load_sim_config(args, board_data=bp)
     before = run_coupled_simulation(bp, cfg)
     plan = plan_thermal_vias(
         bp,
@@ -122,7 +135,7 @@ def _cmd_writeback(args: argparse.Namespace) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     bp = load_board_physics(args.input)
-    cfg = _load_sim_config(args)
+    cfg = _load_sim_config(args, board_data=bp)
     before = run_coupled_simulation(bp, cfg)
     plan = plan_thermal_vias(
         bp,
@@ -222,6 +235,36 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_sweep(args: argparse.Namespace) -> int:
+    bp = load_board_physics(args.input)
+    cfg = _load_sim_config(args, board_data=bp)
+    sweep_res = run_design_sweep(
+        bp,
+        base_sim_config=cfg,
+        target_net=args.net,
+        t_threshold_c=args.threshold,
+        pitch_mm=args.pitch,
+        hole_diameter_mm=args.hole_mm,
+        via_diameter_mm=args.via_mm,
+        clearance_mm=args.clearance,
+        max_vias=args.max_vias,
+        force_vias=True,
+    )
+    md = generate_sweep_markdown(sweep_res)
+    artifacts: list[str] = []
+    if args.out_dir:
+        out = Path(args.out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "sweep_summary.json").write_text(
+            json.dumps(sweep_res, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        (out / "sweep_report.md").write_text(md, encoding="utf-8")
+        artifacts = ["sweep_summary.json", "sweep_report.md"]
+    payload = {**sweep_res, "artifacts": artifacts}
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _cmd_mcp(_args: argparse.Namespace) -> int:
     from eprj3_thermo.mcp_server import run_stdio_server
 
@@ -242,6 +285,18 @@ def _add_sim_flags(p: argparse.ArgumentParser) -> None:
         action="store_true",
         default=False,
         help="Enable bidirectional temperature-dependent copper conductivity coupling",
+    )
+    p.add_argument(
+        "--auto-heat",
+        action="store_true",
+        default=False,
+        help="Heuristically infer 1-2 default heat sources when sim_config has no heat_sources",
+    )
+    p.add_argument(
+        "--auto-heat-w",
+        type=float,
+        default=1.5,
+        help="Total default power (W) used by --auto-heat (default: 1.5)",
     )
 
 
@@ -301,6 +356,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-verify-reopen", action="store_true")
     p_run.add_argument("--allow-existing-copy", action="store_true")
     p_run.set_defaults(func=_cmd_run)
+
+    p_sweep = sub.add_parser(
+        "sweep",
+        help="Compare 4 classic engineering variants (FR-4 1oz/2oz/thermal vias vs Aluminum MCPCB)",
+    )
+    p_sweep.add_argument("input", help="Input .eprj3/.epcb2/.epro2 or board_physics.json")
+    _add_sim_flags(p_sweep)
+    _add_opt_flags(p_sweep)
+    p_sweep.add_argument("-o", "--out-dir", default=None, help="Output directory for sweep_summary.json & sweep_report.md")
+    p_sweep.set_defaults(func=_cmd_sweep)
 
     p_mcp = sub.add_parser("mcp", help="Start lightweight stdio MCP server")
     p_mcp.set_defaults(func=_cmd_mcp)
