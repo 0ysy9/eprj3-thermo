@@ -1,7 +1,8 @@
 """2.5D FVM Electro-Thermal, Quasi-Static Biot-Savart, and EMI Split-Plane Solver.
 
 Explicit modeling scope (approximate numerical physics solver):
-  - DC IR-Drop: 2.5D FVM sparse solve of div(sigma * grad(V)) = I across copper layers + PTH via barrels.
+  - DC IR-Drop: 2.5D FVM sparse solve of -div_xy(sigma * t_Cu * grad_xy(V)) = i_s
+    (discrete form G * V = I) across copper layers + PTH via barrels.
   - Steady-State Thermal: 2.5D FVM sparse solve combining lateral copper/substrate conduction,
     through-thickness dielectric resistance (FR-4 or Aluminum MCPCB), plated via thermal barrels,
     and top/bottom natural convection + linearized radiation boundary conditions.
@@ -52,6 +53,10 @@ def get_default_sim_config() -> dict[str, Any]:
         "h_top": 12.0,  # W/(m^2*K) natural convection + linearized radiation
         "h_bot": 8.0,  # W/(m^2*K)
         "sigma_cu_s_m": SIGMA_CU,
+        "temp_dependent_cu": False,  # Optional bidirectional electro-thermal coupling
+        "cu_alpha_per_k": 0.00393,  # Copper TCR at 20 C (IEC standard)
+        "electro_thermal_max_iter": 3,
+        "electro_thermal_tol_c": 0.2,
         "k_cu_w_mk": K_CU,
         "k_fr4_xy_w_mk": K_FR4_XY,
         "k_fr4_z_w_mk": K_FR4_Z,
@@ -109,8 +114,9 @@ def solve_dc_ir_drop(
     current_a: float,
     sigma_cu: float = SIGMA_CU,
     via_plating_m: float = VIA_PLATING_M,
+    sigma_grid: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Solve 2.5D FVM DC IR-Drop: div(sigma * grad(V)) = I across copper layers + via barrels."""
+    """Solve 2.5D FVM DC IR-Drop: -div_xy(sigma * t_Cu * grad_xy(V)) = i_s (discrete G * V = I)."""
     t0 = time.perf_counter()
     n_layers, ny, nx = net_mask.shape
     node_id = np.full((n_layers, ny, nx), -1, dtype=np.int32)
@@ -133,16 +139,26 @@ def solve_dc_ir_drop(
         np.add.at(diag, u, g)
         np.add.at(diag, v, g)
 
-    # In-plane edges (square cells => h/h cancels, G = sigma * t_cu)
+    # In-plane edges (square cells => h/h cancels, G = sigma_eff * t_cu)
     for l in range(n_layers):
-        g_sheet = sigma_cu * layer_cu_thick_m[l]
+        t_l = layer_cu_thick_m[l]
         ids = node_id[l]
         mh = (ids[:, :-1] >= 0) & (ids[:, 1:] >= 0)
         uh, vh = ids[:, :-1][mh], ids[:, 1:][mh]
-        _add_edges(uh, vh, np.full(len(uh), g_sheet, dtype=np.float64))
         mv = (ids[:-1, :] >= 0) & (ids[1:, :] >= 0)
         uv, vv = ids[:-1, :][mv], ids[1:, :][mv]
-        _add_edges(uv, vv, np.full(len(uv), g_sheet, dtype=np.float64))
+        if sigma_grid is None:
+            g_sheet = sigma_cu * t_l
+            _add_edges(uh, vh, np.full(len(uh), g_sheet, dtype=np.float64))
+            _add_edges(uv, vv, np.full(len(uv), g_sheet, dtype=np.float64))
+        else:
+            sl = sigma_grid[l]
+            s1h, s2h = sl[:, :-1][mh], sl[:, 1:][mh]
+            gh = (2.0 * s1h * s2h / np.maximum(s1h + s2h, 1e-12)) * t_l
+            _add_edges(uh, vh, gh)
+            s1v, s2v = sl[:-1, :][mv], sl[1:, :][mv]
+            gv = (2.0 * s1v * s2v / np.maximum(s1v + s2v, 1e-12)) * t_l
+            _add_edges(uv, vv, gv)
 
     # Via barrel vertical edges spanning via layer_indices
     for via in vias:
@@ -160,7 +176,13 @@ def solve_dc_ir_drop(
                 if u >= 0 and v >= 0:
                     dz = abs(layer_z_m[l1] - layer_z_m[l0])
                     if dz > 1e-9:
-                        g_via = sigma_cu * area_barrel / dz
+                        if sigma_grid is None:
+                            s_eff = sigma_cu
+                        else:
+                            s0 = float(sigma_grid[l0, iy, ix])
+                            s1 = float(sigma_grid[l1, iy, ix])
+                            s_eff = 2.0 * s0 * s1 / max(s0 + s1, 1e-12)
+                        g_via = s_eff * area_barrel / dz
                         _add_edges(
                             np.array([u], dtype=np.int32),
                             np.array([v], dtype=np.int32),
@@ -200,39 +222,44 @@ def solve_dc_ir_drop(
     joule_w = np.zeros((n_layers, ny, nx), dtype=np.float64)
 
     for l in range(n_layers):
-        g_sheet = sigma_cu * layer_cu_thick_m[l]
+        t_l = layer_cu_thick_m[l]
         vl = V_grid[l]
         valid_h = net_mask[l, :, :-1] & net_mask[l, :, 1:]
         dvh = np.where(valid_h, vl[:, :-1] - vl[:, 1:], 0.0)
-        ih = g_sheet * dvh
-        ph = 0.5 * g_sheet * dvh * dvh
+        if sigma_grid is None:
+            gh_arr = sigma_cu * t_l
+        else:
+            sl = sigma_grid[l]
+            gh_arr = (2.0 * sl[:, :-1] * sl[:, 1:] / np.maximum(sl[:, :-1] + sl[:, 1:], 1e-12)) * t_l
+        ih = gh_arr * dvh
+        ph = 0.5 * gh_arr * dvh * dvh
         joule_w[l, :, :-1] += ph
         joule_w[l, :, 1:] += ph
 
         valid_v = net_mask[l, :-1, :] & net_mask[l, 1:, :]
         dvv = np.where(valid_v, vl[:-1, :] - vl[1:, :], 0.0)
-        iv = g_sheet * dvv
-        pv = 0.5 * g_sheet * dvv * dvv
+        if sigma_grid is None:
+            gv_arr = sigma_cu * t_l
+        else:
+            sl = sigma_grid[l]
+            gv_arr = (2.0 * sl[:-1, :] * sl[1:, :] / np.maximum(sl[:-1, :] + sl[1:, :], 1e-12)) * t_l
+        iv = gv_arr * dvv
+        pv = 0.5 * gv_arr * dvv * dvv
         joule_w[l, :-1, :] += pv
         joule_w[l, 1:, :] += pv
 
+        # FVM flux-consistent cell-center current integral: J * dA = 0.5 * (I_in + I_out) * h
         ix_in = np.zeros((ny, nx), dtype=np.float64)
         ix_out = np.zeros((ny, nx), dtype=np.float64)
         ix_in[:, 1:] = ih
         ix_out[:, :-1] = ih
-        cnt_x = np.zeros((ny, nx), dtype=np.float64)
-        cnt_x[:, 1:] += valid_h
-        cnt_x[:, :-1] += valid_h
-        Jx[l] = np.where(cnt_x > 0, (ix_in + ix_out) / np.maximum(cnt_x, 1.0) / grid_m, 0.0)
+        Jx[l] = np.where(net_mask[l], 0.5 * (ix_in + ix_out) / grid_m, 0.0)
 
         iy_in = np.zeros((ny, nx), dtype=np.float64)
         iy_out = np.zeros((ny, nx), dtype=np.float64)
         iy_in[1:, :] = iv
         iy_out[:-1, :] = iv
-        cnt_y = np.zeros((ny, nx), dtype=np.float64)
-        cnt_y[1:, :] += valid_v
-        cnt_y[:-1, :] += valid_v
-        Jy[l] = np.where(cnt_y > 0, (iy_in + iy_out) / np.maximum(cnt_y, 1.0) / grid_m, 0.0)
+        Jy[l] = np.where(net_mask[l], 0.5 * (iy_in + iy_out) / grid_m, 0.0)
 
     # Via barrel Joule heat
     for via in vias:
@@ -247,7 +274,13 @@ def solve_dc_ir_drop(
             if 0 <= l0 < n_layers and 0 <= l1 < n_layers and net_mask[l0, iy, ix] and net_mask[l1, iy, ix]:
                 dz = abs(layer_z_m[l1] - layer_z_m[l0])
                 if dz > 1e-9:
-                    g_via = sigma_cu * area_barrel / dz
+                    if sigma_grid is None:
+                        s_eff = sigma_cu
+                    else:
+                        s0 = float(sigma_grid[l0, iy, ix])
+                        s1 = float(sigma_grid[l1, iy, ix])
+                        s_eff = 2.0 * s0 * s1 / max(s0 + s1, 1e-12)
+                    g_via = s_eff * area_barrel / dz
                     dv = V_grid[l0, iy, ix] - V_grid[l1, iy, ix]
                     pv = 0.5 * g_via * dv * dv
                     joule_w[l0, iy, ix] += pv
@@ -826,14 +859,8 @@ def run_coupled_simulation(
         extra_vias=extra_vias,
     )
 
-    # 1. DC IR-Drop across configured power nets
-    total_Jx = np.zeros((grid.n_layers, grid.ny, grid.nx), dtype=np.float64)
-    total_Jy = np.zeros((grid.n_layers, grid.ny, grid.nx), dtype=np.float64)
-    total_J_vol = np.zeros((grid.n_layers, grid.ny, grid.nx), dtype=np.float64)
-    total_joule = np.zeros((grid.n_layers, grid.ny, grid.nx), dtype=np.float64)
-    primary_V: np.ndarray | None = None
-    power_net_reports: list[dict[str, Any]] = []
-
+    # 1. Pre-resolve configured power nets (reusable across optional electro-thermal iterations)
+    resolved_power_nets: list[dict[str, Any]] = []
     for pn in cfg.get("power_nets", []):
         net_name = str(pn["net"])
         current_a = float(pn["current_a"])
@@ -882,7 +909,6 @@ def run_coupled_simulation(
                 board_data, grid, net_mask, net_vias, net_name
             )
         else:
-            # Verify source and sink belong to the same 3D connected component
             comp_id, comp_sizes = find_connected_components_3d(net_mask, net_vias)
             src_cids = {int(comp_id[c]) for c in src_cells if comp_id[c] >= 0}
             snk_cids = {int(comp_id[c]) for c in snk_cells if comp_id[c] >= 0}
@@ -895,75 +921,66 @@ def run_coupled_simulation(
                     f"Power net {net_name!r}: source and sink are electrically disconnected on {grid_mm} mm grid."
                 )
 
-        ir = solve_dc_ir_drop(
-            net_mask=net_mask,
-            layer_cu_thick_m=grid.layer_cu_thick_m,
-            layer_z_m=grid.layer_z_m,
-            vias=net_vias,
-            grid_m=grid.grid_m,
-            source_cells=src_cells,
-            sink_cells=snk_cells,
-            current_a=current_a,
-            sigma_cu=float(cfg["sigma_cu_s_m"]),
-            via_plating_m=via_plating_m,
-        )
-        total_Jx += ir["Jx"]
-        total_Jy += ir["Jy"]
-        total_J_vol = np.maximum(total_J_vol, ir["J_vol_amm2"])
-        total_joule += ir["joule_w"]
-        if primary_V is None:
-            primary_V = ir["V_grid"]
-
-        pl, piy, pix = ir["j_peak_index"]
-        power_net_reports.append(
+        resolved_power_nets.append(
             {
                 "net": net_name,
                 "current_a": current_a,
-                "ir_drop_mv": round(ir["ir_drop_mv"], 3),
-                "joule_power_mw": round(ir["total_joule_w"] * 1e3, 3),
-                "expected_iv_mw": round(ir["expected_iv_w"] * 1e3, 3),
-                "j_peak_amm2": round(ir["j_peak_amm2"], 2),
-                "bottleneck_mm": [round(float(grid.xs_mm[pix]), 3), round(float(grid.ys_mm[piy]), 3)],
-                "bottleneck_layer": grid.copper_layers[pl]["name"],
-                "active_nodes": ir["active_nodes"],
-                "solve_ms": round(ir["solve_ms"], 2),
-                "connectivity": conn_info,
+                "net_mask": net_mask,
+                "net_vias": net_vias,
+                "src_cells": src_cells,
+                "snk_cells": snk_cells,
+                "conn_info": conn_info,
             }
         )
 
-    # 2. Decoupled Biot-Savart near-field magnetic flux density at z_mm
-    bbox = board_data["board"]["bbox_mm"]
-    obs_nx = max(2, int(math.ceil(bbox["width"] / b_grid_mm)))
-    obs_ny = max(2, int(math.ceil(bbox["height"] / b_grid_mm)))
-    obs_xs_mm = bbox["xmin"] + (np.arange(obs_nx) + 0.5) * b_grid_mm
-    obs_ys_mm = bbox["ymin"] + (np.arange(obs_ny) + 0.5) * b_grid_mm
-    z_mm = float(cfg["z_mm"])
-    bs = compute_biot_savart_plane(
-        Jx=total_Jx,
-        Jy=total_Jy,
-        xs_m=grid.xs_m,
-        ys_m=grid.ys_m,
-        layer_z_m=grid.layer_z_m,
-        grid_m=grid.grid_m,
-        obs_xs_m=obs_xs_mm * 1e-3,
-        obs_ys_m=obs_ys_mm * 1e-3,
-        obs_z_m=z_mm * 1e-3,
-    )
-    b_piy, b_pix = bs["peak_obs_index"]
-    peak_b = bs["peak_B_uT"]
-    hot_loop_bbox = None
-    if peak_b > 1e-6:
-        hl_mask = bs["Bmag_uT"] >= 0.5 * peak_b
-        hy, hx = np.nonzero(hl_mask)
-        if len(hx) > 0:
-            hot_loop_bbox = [
-                round(float(obs_xs_mm[hx.min()]), 2),
-                round(float(obs_ys_mm[hy.min()]), 2),
-                round(float(obs_xs_mm[hx.max()]), 2),
-                round(float(obs_ys_mm[hy.max()]), 2),
-            ]
+    def _solve_all_power_nets(sigma_grid: np.ndarray | None) -> tuple[
+        np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, list[dict[str, Any]]
+    ]:
+        t_jx = np.zeros((grid.n_layers, grid.ny, grid.nx), dtype=np.float64)
+        t_jy = np.zeros((grid.n_layers, grid.ny, grid.nx), dtype=np.float64)
+        t_jvol = np.zeros((grid.n_layers, grid.ny, grid.nx), dtype=np.float64)
+        t_joule = np.zeros((grid.n_layers, grid.ny, grid.nx), dtype=np.float64)
+        p_v: np.ndarray | None = None
+        reports: list[dict[str, Any]] = []
+        for item in resolved_power_nets:
+            ir = solve_dc_ir_drop(
+                net_mask=item["net_mask"],
+                layer_cu_thick_m=grid.layer_cu_thick_m,
+                layer_z_m=grid.layer_z_m,
+                vias=item["net_vias"],
+                grid_m=grid.grid_m,
+                source_cells=item["src_cells"],
+                sink_cells=item["snk_cells"],
+                current_a=item["current_a"],
+                sigma_cu=float(cfg["sigma_cu_s_m"]),
+                via_plating_m=via_plating_m,
+                sigma_grid=sigma_grid,
+            )
+            t_jx += ir["Jx"]
+            t_jy += ir["Jy"]
+            t_jvol = np.maximum(t_jvol, ir["J_vol_amm2"])
+            t_joule += ir["joule_w"]
+            if p_v is None:
+                p_v = ir["V_grid"]
+            pl, piy, pix = ir["j_peak_index"]
+            reports.append(
+                {
+                    "net": item["net"],
+                    "current_a": item["current_a"],
+                    "ir_drop_mv": round(ir["ir_drop_mv"], 3),
+                    "joule_power_mw": round(ir["total_joule_w"] * 1e3, 3),
+                    "expected_iv_mw": round(ir["expected_iv_w"] * 1e3, 3),
+                    "j_peak_amm2": round(ir["j_peak_amm2"], 2),
+                    "bottleneck_mm": [round(float(grid.xs_mm[pix]), 3), round(float(grid.ys_mm[piy]), 3)],
+                    "bottleneck_layer": grid.copper_layers[pl]["name"],
+                    "active_nodes": ir["active_nodes"],
+                    "solve_ms": round(ir["solve_ms"], 2),
+                    "connectivity": item["conn_info"],
+                }
+            )
+        return t_jx, t_jy, t_jvol, t_joule, p_v, reports
 
-    # 3. Assemble device heat sources + Joule heating -> 2.5D Steady-State Thermal FVM
+    # 2. Assemble device heat sources
     dev_power = np.zeros((grid.n_layers, grid.ny, grid.nx), dtype=np.float64)
     heat_source_reports: list[dict[str, Any]] = []
     comp_by_desig = {c["designator"]: c for c in board_data.get("components", [])}
@@ -1007,7 +1024,6 @@ def run_coupled_simulation(
             )
 
         if not np.any(hmask):
-            # Fallback to center of board if region fell slightly outside cell centers
             hmask[grid.ny // 2, grid.nx // 2] = True
         cnt = int(hmask.sum())
         dev_power[li][hmask] += pwr / cnt
@@ -1022,29 +1038,132 @@ def run_coupled_simulation(
             }
         )
 
-    th = solve_thermal_2p5d(
-        board_mask=grid.board_mask,
-        copper_mask=grid.copper_mask,
-        power_w=dev_power + total_joule,
-        grid_m=grid.grid_m,
-        substrate=substrate,
-        copper_thick_m=grid.layer_cu_thick_m,
-        diel_thick_m=grid.diel_thick_m,
-        vias=grid.vias_grid,
-        t_amb_c=float(cfg["t_amb_c"]),
-        h_top=float(cfg["h_top"]),
-        h_bot=float(cfg["h_bot"]),
-        k_cu=float(cfg["k_cu_w_mk"]),
-        k_fr4_xy=float(cfg["k_fr4_xy_w_mk"]),
-        k_fr4_z=float(cfg["k_fr4_z_w_mk"]),
-        mcpcb_diel_thick_m=float(cfg["mcpcb_diel_thick_mm"]) * 1e-3,
-        mcpcb_diel_k=float(cfg["mcpcb_diel_k_w_mk"]),
-        mcpcb_al_thick_m=float(cfg["mcpcb_al_thick_mm"]) * 1e-3,
-        k_al=float(cfg["k_al_w_mk"]),
-        via_plating_m=via_plating_m,
-    )
+    def _solve_thermal(joule_arr: np.ndarray) -> dict[str, Any]:
+        return solve_thermal_2p5d(
+            board_mask=grid.board_mask,
+            copper_mask=grid.copper_mask,
+            power_w=dev_power + joule_arr,
+            grid_m=grid.grid_m,
+            substrate=substrate,
+            copper_thick_m=grid.layer_cu_thick_m,
+            diel_thick_m=grid.diel_thick_m,
+            vias=grid.vias_grid,
+            t_amb_c=float(cfg["t_amb_c"]),
+            h_top=float(cfg["h_top"]),
+            h_bot=float(cfg["h_bot"]),
+            k_cu=float(cfg["k_cu_w_mk"]),
+            k_fr4_xy=float(cfg["k_fr4_xy_w_mk"]),
+            k_fr4_z=float(cfg["k_fr4_z_w_mk"]),
+            mcpcb_diel_thick_m=float(cfg["mcpcb_diel_thick_mm"]) * 1e-3,
+            mcpcb_diel_k=float(cfg["mcpcb_diel_k_w_mk"]),
+            mcpcb_al_thick_m=float(cfg["mcpcb_al_thick_mm"]) * 1e-3,
+            k_al=float(cfg["k_al_w_mk"]),
+            via_plating_m=via_plating_m,
+        )
 
-    # 4. EMI split-plane crossing check
+    # 3. Initial electro-thermal solve (at nominal sigma_20) + optional bidirectional sigma(T) iterations
+    total_Jx, total_Jy, total_J_vol, total_joule, primary_V, power_net_reports = _solve_all_power_nets(None)
+    th = _solve_thermal(total_joule)
+
+    temp_dep_enabled = bool(cfg.get("temp_dependent_cu", False))
+    alpha_cu = float(cfg.get("cu_alpha_per_k", 0.00393))
+    sigma_20 = float(cfg["sigma_cu_s_m"])
+    coupling_info: dict[str, Any] = {
+        "enabled": temp_dep_enabled,
+        "cu_alpha_per_k": alpha_cu,
+        "iterations": 0,
+        "converged": True,
+    }
+    if temp_dep_enabled and resolved_power_nets:
+        max_iter = max(1, int(cfg.get("electro_thermal_max_iter", 3)))
+        tol_c = float(cfg.get("electro_thermal_tol_c", 0.2))
+        init_t = float(th["T_top_max_c"])
+        init_dv = float(power_net_reports[0]["ir_drop_mv"])
+        history = [
+            {
+                "iter": 0,
+                "T_top_max_c": round(init_t, 2),
+                "primary_ir_drop_mv": round(init_dv, 3),
+                "total_joule_mw": round(float(total_joule.sum()) * 1e3, 3),
+            }
+        ]
+        prev_t = init_t
+        converged = False
+        for it in range(1, max_iter + 1):
+            # Map thermal layer temperatures onto electrical copper layers
+            t_for_elec = np.full((grid.n_layers, grid.ny, grid.nx), float(cfg["t_amb_c"]), dtype=np.float64)
+            t_th = th["T_grid"]
+            for l in range(grid.n_layers):
+                src_l = min(l, t_th.shape[0] - 1)
+                t_for_elec[l] = np.where(np.isfinite(t_th[src_l]), t_th[src_l], float(cfg["t_amb_c"]))
+            denom = np.maximum(1.0 + alpha_cu * (t_for_elec - 20.0), 0.2)
+            sigma_grid = sigma_20 / denom
+            total_Jx, total_Jy, total_J_vol, total_joule, primary_V, power_net_reports = _solve_all_power_nets(
+                sigma_grid
+            )
+            th = _solve_thermal(total_joule)
+            cur_t = float(th["T_top_max_c"])
+            cur_dv = float(power_net_reports[0]["ir_drop_mv"])
+            history.append(
+                {
+                    "iter": it,
+                    "T_top_max_c": round(cur_t, 2),
+                    "primary_ir_drop_mv": round(cur_dv, 3),
+                    "total_joule_mw": round(float(total_joule.sum()) * 1e3, 3),
+                }
+            )
+            if abs(cur_t - prev_t) <= tol_c:
+                converged = True
+                break
+            prev_t = cur_t
+
+        coupling_info = {
+            "enabled": True,
+            "cu_alpha_per_k": alpha_cu,
+            "iterations": len(history) - 1,
+            "converged": converged,
+            "initial_T_top_max_c": round(init_t, 2),
+            "final_T_top_max_c": round(float(th["T_top_max_c"]), 2),
+            "delta_T_top_c": round(float(th["T_top_max_c"]) - init_t, 2),
+            "initial_ir_drop_mv": round(init_dv, 3),
+            "final_ir_drop_mv": round(float(power_net_reports[0]["ir_drop_mv"]), 3),
+            "delta_ir_drop_mv": round(float(power_net_reports[0]["ir_drop_mv"]) - init_dv, 3),
+            "history": history,
+        }
+
+    # 4. Decoupled Biot-Savart near-field magnetic flux density at z_mm (using converged J)
+    bbox = board_data["board"]["bbox_mm"]
+    obs_nx = max(2, int(math.ceil(bbox["width"] / b_grid_mm)))
+    obs_ny = max(2, int(math.ceil(bbox["height"] / b_grid_mm)))
+    obs_xs_mm = bbox["xmin"] + (np.arange(obs_nx) + 0.5) * b_grid_mm
+    obs_ys_mm = bbox["ymin"] + (np.arange(obs_ny) + 0.5) * b_grid_mm
+    z_mm = float(cfg["z_mm"])
+    bs = compute_biot_savart_plane(
+        Jx=total_Jx,
+        Jy=total_Jy,
+        xs_m=grid.xs_m,
+        ys_m=grid.ys_m,
+        layer_z_m=grid.layer_z_m,
+        grid_m=grid.grid_m,
+        obs_xs_m=obs_xs_mm * 1e-3,
+        obs_ys_m=obs_ys_mm * 1e-3,
+        obs_z_m=z_mm * 1e-3,
+    )
+    b_piy, b_pix = bs["peak_obs_index"]
+    peak_b = bs["peak_B_uT"]
+    hot_loop_bbox = None
+    if peak_b > 1e-6:
+        hl_mask = bs["Bmag_uT"] >= 0.5 * peak_b
+        hy, hx = np.nonzero(hl_mask)
+        if len(hx) > 0:
+            hot_loop_bbox = [
+                round(float(obs_xs_mm[hx.min()]), 2),
+                round(float(obs_ys_mm[hy.min()]), 2),
+                round(float(obs_xs_mm[hx.max()]), 2),
+                round(float(obs_ys_mm[hy.max()]), 2),
+            ]
+
+    # 5. EMI split-plane crossing check
     emi_split = check_emi_split_plane_crossings(
         board_data=board_data,
         grid=grid,
@@ -1067,6 +1186,8 @@ def run_coupled_simulation(
             "h_top_w_m2k": float(cfg["h_top"]),
             "h_bot_w_m2k": float(cfg["h_bot"]),
             "sigma_cu_s_m": float(cfg["sigma_cu_s_m"]),
+            "temp_dependent_cu": temp_dep_enabled,
+            "cu_alpha_per_k": alpha_cu,
             "k_cu_w_mk": float(cfg["k_cu_w_mk"]),
             "k_fr4_xy_w_mk": float(cfg["k_fr4_xy_w_mk"]),
             "k_fr4_z_w_mk": float(cfg["k_fr4_z_w_mk"]),
@@ -1077,10 +1198,11 @@ def run_coupled_simulation(
             "via_plating_um": float(cfg["via_plating_um"]),
             "z_obs_mm": z_mm,
             "scope_disclaimer": (
-                "本工具为 2.5D 快速近似电—热—准静态近场磁求解器（基于均匀自然对流与各向同性等效材料假设），"
+                "本工具为 2.5D 快速近似电—热—准静态近场磁求解器（基于均匀自然对流、正交各向异性 FR-4 与均匀等效材料假设），"
                 "适用于布局迭代与瓶颈定位，不替代三维 CFD 气流仿真、GHz 全波电磁仿真或实物热像仪/探头实测。"
             ),
         },
+        "electro_thermal_coupling": coupling_info,
         "heat_sources": heat_source_reports,
         "power_nets": power_net_reports,
         "thermal": {

@@ -10,13 +10,18 @@ from eprj3_thermo.solver import SIGMA_CU, compute_biot_savart_plane, solve_dc_ir
 
 
 def test_straight_wire_ir_drop_and_biot_savart_analytical_calibration() -> None:
-    """Verify FVM IR-Drop against R=L/(sigma*t*w) and Biot-Savart against mu0*I/(2*pi*z)."""
+    """Verify FVM IR-Drop against R=L/(sigma*t*w) and Biot-Savart against mu0*I/(2*pi*z).
+
+    Uses nx = int(round(L_mm / grid_mm)) + 1 = 401 cells on a 0.5 mm grid (w = 0.5 mm)
+    so the center-to-center effective wire length is identically L_eff = 200.0 mm for
+    both DC resistance and Biot-Savart finite-length analytical comparisons.
+    """
     L_mm = 200.0
     I_a = 5.0
     t_cu_m = 0.035e-3
     grid_mm = 0.5
     grid_m = grid_mm * 1e-3
-    nx = int(round(L_mm / grid_mm))
+    nx = int(round(L_mm / grid_mm)) + 1  # 401 cells => center-to-center L_eff = 200.0 mm
     ny = 3
 
     net_mask = np.zeros((1, ny, nx), dtype=bool)
@@ -35,18 +40,23 @@ def test_straight_wire_ir_drop_and_biot_savart_analytical_calibration() -> None:
         current_a=I_a,
     )
 
-    # 1. Exact DC resistance & Joule power conservation
+    # 1. Exact DC resistance & Joule power conservation (L_eff = 200.0 mm, w = 0.5 mm)
     L_eff_m = (nx - 1) * grid_m
+    assert abs(L_eff_m - 0.200) < 1e-12
     R_theory = L_eff_m / (SIGMA_CU * t_cu_m * grid_m)
     dv_theory_mv = I_a * R_theory * 1e3
     rel_err_dv = abs(ir["ir_drop_mv"] - dv_theory_mv) / dv_theory_mv
     assert rel_err_dv < 1e-8, f"IR-Drop relative error too high: {rel_err_dv}"
     assert abs(ir["total_joule_w"] - ir["expected_iv_w"]) / ir["expected_iv_w"] < 1e-9
 
+    # Total dipole moment sum(Jx * dA) == I * L_eff exactly
+    dipole_sum = float(np.sum(ir["Jx"]) * grid_m * grid_m)
+    assert abs(dipole_sum - I_a * L_eff_m) / (I_a * L_eff_m) < 1e-9
+
     # 2. Biot-Savart calibration at z = 2.0 mm and z = 5.0 mm above wire midpoint
     x_mid = np.array([0.5 * (xs_m[0] + xs_m[-1])])
     y_mid = np.array([ys_m[1]])
-    half_L = 0.5 * L_mm * 1e-3
+    half_L = 0.5 * L_eff_m
 
     for z_mm, max_inf_err in ((2.0, 0.0005), (5.0, 0.002)):
         z_m = z_mm * 1e-3
