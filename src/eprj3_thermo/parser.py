@@ -532,15 +532,23 @@ def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
     copper_layer_ids = [c["layer_id"] for c in copper_layers]
     copper_layer_set = set(copper_layer_ids)
 
-    # 2. Board outline (POLY on layer 11 / BOARD_OUTLINE preferred; fallback to stitched layer-11 LINE/ARC)
+    # 2. Board outline & internal cutouts (POLY on layer 11 / BOARD_OUTLINE + stitched layer-11 LINE/ARC/CIRCLE)
     outline_polys: list[list[tuple[float, float]]] = []
     for v in live.get("POLY", {}).values():
         if v.get("polyType") == "BOARD_OUTLINE" or v.get("layerId") == 11:
-            pts = _decode_single_path(v.get("path", []), MIL_TO_MM)
-            if len(pts) >= 3:
-                outline_polys.append(pts)
-    if not outline_polys:
-        outline_polys = _stitch_outline_segments(live)
+            raw_path = v.get("path", [])
+            if raw_path and isinstance(raw_path[0], list):
+                for sub_ring in raw_path:
+                    pts = _decode_single_path(sub_ring, MIL_TO_MM)
+                    if len(pts) >= 3:
+                        outline_polys.append(pts)
+            else:
+                pts = _decode_single_path(raw_path, MIL_TO_MM)
+                if len(pts) >= 3:
+                    outline_polys.append(pts)
+    stitched_polys = _stitch_outline_segments(live)
+    if stitched_polys:
+        outline_polys.extend(stitched_polys)
     if not outline_polys:
         raise ValueError("Board outline not found on layer 11 / BOARD_OUTLINE")
 
@@ -552,17 +560,57 @@ def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
             a += x0 * y1 - x1 * y0
         return abs(0.5 * a)
 
+    def _point_in_poly_evenodd(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+        inside = False
+        n = len(poly)
+        for i in range(n):
+            x0, y0 = poly[i]
+            x1, y1 = poly[(i + 1) % n]
+            if (y0 > py) != (y1 > py):
+                x_int = x0 + (py - y0) * (x1 - x0) / (y1 - y0)
+                if px < x_int:
+                    inside = not inside
+        return inside
+
     outline_polys.sort(key=_poly_area, reverse=True)
     board_outline = outline_polys[0]
+    main_area = _poly_area(board_outline)
     xs = [p[0] for p in board_outline]
     ys = [p[1] for p in board_outline]
+    xmin_b, xmax_b = min(xs), max(xs)
+    ymin_b, ymax_b = min(ys), max(ys)
+
+    board_cutouts: list[list[tuple[float, float]]] = []
+    seen_cutout_sigs: list[tuple[float, float, float]] = []
+    for cand in outline_polys[1:]:
+        area = _poly_area(cand)
+        if area <= 1e-4 or area >= 0.99 * main_area:
+            continue
+        cx = sum(p[0] for p in cand) / len(cand)
+        cy = sum(p[1] for p in cand) / len(cand)
+        # Candidate must lie inside the outer board bounding box and inside board_outline
+        if not (xmin_b - 1e-3 <= cx <= xmax_b + 1e-3 and ymin_b - 1e-3 <= cy <= ymax_b + 1e-3):
+            continue
+        inside_center = _point_in_poly_evenodd(cx, cy, board_outline)
+        inside_verts = sum(1 for vx, vy in cand if _point_in_poly_evenodd(vx, vy, board_outline))
+        if not (inside_center or inside_verts >= max(1, (len(cand) + 1) // 2)):
+            continue
+        # Deduplicate identical cutouts when both POLY and LINE/ARC represent the same hole
+        if any(
+            math.hypot(cx - sx, cy - sy) < 0.05 and abs(area - sa) <= 0.02 * max(area, sa)
+            for sx, sy, sa in seen_cutout_sigs
+        ):
+            continue
+        seen_cutout_sigs.append((cx, cy, area))
+        board_cutouts.append(cand)
+
     bbox_mm = {
-        "xmin": round(min(xs), 4),
-        "ymin": round(min(ys), 4),
-        "xmax": round(max(xs), 4),
-        "ymax": round(max(ys), 4),
-        "width": round(max(xs) - min(xs), 4),
-        "height": round(max(ys) - min(ys), 4),
+        "xmin": round(xmin_b, 4),
+        "ymin": round(ymin_b, 4),
+        "xmax": round(xmax_b, 4),
+        "ymax": round(ymax_b, 4),
+        "width": round(xmax_b - xmin_b, 4),
+        "height": round(ymax_b - ymin_b, 4),
     }
 
     # 3. Tracks (LINE + ARC on copper layers)
@@ -947,6 +995,7 @@ def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
         "source_name": source_name,
         "board": {
             "outline_mm": [[round(x, 5), round(y, 5)] for x, y in board_outline],
+            "cutouts_mm": [[[round(x, 5), round(y, 5)] for x, y in c] for c in board_cutouts],
             "bbox_mm": bbox_mm,
         },
         "stackup": stackup_raw,
@@ -975,6 +1024,7 @@ def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
             "teardrop_count": teardrops_count,
             "keepout_count": len(keepouts),
             "npth_hole_count": len(npth_holes),
+            "board_cutout_count": len(board_cutouts),
             "via_count": len(vias),
             "net_count": len(nets),
         },
@@ -984,6 +1034,8 @@ def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
 def load_board_physics(input_path: Path | str) -> dict[str, Any]:
     """Load either a pre-parsed board_physics.json contract or parse a V3 project."""
     path = Path(input_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Input path does not exist: {path}")
     if path.is_file() and path.suffix.lower() == ".json":
         return json.loads(path.read_text(encoding="utf-8"))
     return parse_board_physics(path)
@@ -1150,7 +1202,8 @@ def build_board_grid(
     xs_m = xs_mm * 1e-3
     ys_m = ys_mm * 1e-3
 
-    board_mask = rasterize_polygon_evenodd([board_data["board"]["outline_mm"]], xs_mm, ys_mm)
+    board_rings = [board_data["board"]["outline_mm"], *board_data["board"].get("cutouts_mm", [])]
+    board_mask = rasterize_polygon_evenodd(board_rings, xs_mm, ys_mm)
     copper_layers = board_data["copper_layers"]
     n_layers = len(copper_layers)
     layer_idx_map = {int(c["layer_id"]): i for i, c in enumerate(copper_layers)}
