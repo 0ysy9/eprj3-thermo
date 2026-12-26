@@ -138,6 +138,9 @@ for (const v of planned) {
     v.diameter,
     EPCB_PrimitiveViaType.VIA
   );
+  if (!via) {
+    throw new Error(`Failed to create VIA on net '${v.net}' at (${v.x}, ${v.y}) mil`);
+  }
   created.push({
     id: via.getState_PrimitiveId(),
     net: via.getState_Net(),
@@ -207,6 +210,8 @@ def writeback_thermal_vias(
     src_path = Path(source_project).resolve()
     src_dir = src_path.parent if src_path.is_file() else src_path
     out_dir = Path(output_dir).resolve()
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ValueError(f"output_dir exists and is not a directory: {out_dir.name}")
     manifest_path = out_dir / MANIFEST_FILENAME
 
     if out_dir == src_dir:

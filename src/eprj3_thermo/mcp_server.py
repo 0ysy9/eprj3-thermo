@@ -83,8 +83,11 @@ def create_mcp_server() -> Any:
         target_net: str | None = None,
         t_threshold_c: float = 80.0,
         pitch_mm: float = 1.2,
+        hole_diameter_mm: float = 0.30,
+        via_diameter_mm: float = 0.60,
         clearance_mm: float = 0.25,
         max_vias: int = 36,
+        force: bool = False,
         execute_writeback: bool = False,
         output_copy_dir: str | None = None,
         cli_bin: str | None = None,
@@ -101,8 +104,11 @@ def create_mcp_server() -> Any:
             target_net=target_net,
             t_threshold_c=t_threshold_c,
             pitch_mm=pitch_mm,
+            hole_diameter_mm=hole_diameter_mm,
+            via_diameter_mm=via_diameter_mm,
             clearance_mm=clearance_mm,
             max_vias=max_vias,
+            force=force,
         )
 
         wb_result: dict[str, Any] | None = None

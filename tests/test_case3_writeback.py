@@ -96,6 +96,13 @@ def test_case3b_writeback_safety_guards(tmp_path: Path) -> None:
         writeback_thermal_vias(src, unrelated, planned_vias=[], verify_reopen=False, allow_existing_copy=False)
     assert sentinel.exists() and sentinel.read_text(encoding="utf-8") == "do not delete"
 
+    # 6. Passing an existing regular file as output_dir -> raises clean ValueError (not raw NotADirectoryError)
+    reg_file = tmp_path / "plain_file.txt"
+    reg_file.write_text("regular file", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        writeback_thermal_vias(src, reg_file, planned_vias=[], verify_reopen=False, allow_existing_copy=False)
+    assert reg_file.read_text(encoding="utf-8") == "regular file"
+
 
 @pytest.mark.skipif(
     os.environ.get("EPRJ3_THERMO_RUN_CLI_TESTS") != "1",
