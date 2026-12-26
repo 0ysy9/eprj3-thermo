@@ -141,12 +141,12 @@ def _sample_arc_points(
     if sin_half < 1e-9:
         return [(x1, y1)]
     radius = chord / (2.0 * sin_half)
+    # Note: cos(|theta|/2) is already negative for major arcs (180 < |angle| < 360),
+    # so sign * h naturally places the center on the correct side without an extra flip.
     h = radius * math.cos(abs(theta) / 2.0)
     mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
     nx, ny = -dy / chord, dx / chord
     sign = 1.0 if angle_deg > 0 else -1.0
-    if abs(angle_deg) > 180.0:
-        sign = -sign
     cx = mx + sign * h * nx
     cy = my + sign * h * ny
     start_a = math.atan2(y0 - cy, x0 - cx)
@@ -289,11 +289,37 @@ def _extract_blind_via_spans(
     return spans
 
 
+def _sample_full_circle_mm(cx_mm: float, cy_mm: float, r_mm: float, n_seg: int = 36) -> list[tuple[float, float]]:
+    """Sample a closed circular outline polygon in mm."""
+    return [
+        (
+            cx_mm + r_mm * math.cos(2.0 * math.pi * k / n_seg),
+            cy_mm + r_mm * math.sin(2.0 * math.pi * k / n_seg),
+        )
+        for k in range(n_seg)
+    ]
+
+
 def _stitch_outline_segments(
     live: dict[str, dict[str, Any]], tol_mm: float = 0.05
 ) -> list[list[tuple[float, float]]]:
-    """Fallback board-outline reconstruction by stitching layer-11 LINE and ARC segments into closed loops."""
+    """Fallback board-outline reconstruction from layer-11 CIRCLE, full-circle ARC, and stitched LINE/ARC segments."""
+    loops: list[list[tuple[float, float]]] = []
     segs: list[list[tuple[float, float]]] = []
+
+    # 1. Direct layer-11 CIRCLE primitives
+    for v in live.get("CIRCLE", {}).values():
+        if int(v.get("layerId", -1)) != 11:
+            continue
+        cx = v.get("centerX", v.get("cx"))
+        cy = v.get("centerY", v.get("cy"))
+        r = v.get("radius", v.get("r"))
+        if r is None and v.get("diameter") is not None:
+            r = 0.5 * float(v["diameter"])
+        if cx is not None and cy is not None and r is not None and float(r) > 1e-6:
+            loops.append(_sample_full_circle_mm(float(cx) * MIL_TO_MM, float(cy) * MIL_TO_MM, float(r) * MIL_TO_MM))
+
+    # 2. Layer-11 LINE primitives
     for v in live.get("LINE", {}).values():
         if int(v.get("layerId", -1)) != 11:
             continue
@@ -301,12 +327,25 @@ def _stitch_outline_segments(
         p1 = (float(v["endX"]) * MIL_TO_MM, float(v["endY"]) * MIL_TO_MM)
         if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > 1e-6:
             segs.append([p0, p1])
+
+    # 3. Layer-11 ARC primitives (including 360-degree full-circle ARCs with center/radius)
     for v in live.get("ARC", {}).values():
         if int(v.get("layerId", -1)) != 11:
             continue
+        ang = float(v.get("angle", 0.0))
+        if abs(ang) >= 359.9:
+            cx = v.get("centerX", v.get("cx"))
+            cy = v.get("centerY", v.get("cy"))
+            r = v.get("radius", v.get("r"))
+            if cx is not None and cy is not None:
+                cx_f, cy_f = float(cx), float(cy)
+                if r is None and v.get("startX") is not None and v.get("startY") is not None:
+                    r = math.hypot(float(v["startX"]) - cx_f, float(v["startY"]) - cy_f)
+                if r is not None and float(r) > 1e-6:
+                    loops.append(_sample_full_circle_mm(cx_f * MIL_TO_MM, cy_f * MIL_TO_MM, float(r) * MIL_TO_MM))
+            continue
         x0, y0 = float(v["startX"]), float(v["startY"])
         x1, y1 = float(v["endX"]), float(v["endY"])
-        ang = float(v.get("angle", 0.0))
         pts = [(x0 * MIL_TO_MM, y0 * MIL_TO_MM)] + [
             (px * MIL_TO_MM, py * MIL_TO_MM)
             for px, py in _sample_arc_points(x0, y0, x1, y1, ang, max_seg_deg=10.0)
@@ -315,10 +354,9 @@ def _stitch_outline_segments(
             segs.append(pts)
 
     if not segs:
-        return []
+        return loops
 
     used = [False] * len(segs)
-    loops: list[list[tuple[float, float]]] = []
 
     for start_idx in range(len(segs)):
         if used[start_idx]:

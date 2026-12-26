@@ -103,3 +103,71 @@ def test_board_outline_fallback_from_layer11_lines(tmp_path: Path) -> None:
     assert len(bp["board"]["outline_mm"]) == 4
     grid = build_board_grid(bp, grid_mm=0.5)
     assert int(grid.board_mask.sum()) > 1000
+
+
+def test_sample_arc_points_minor_and_major_arcs() -> None:
+    """Verify +-90 deg (minor) and +-270 deg (major) arc endpoint accuracy and midpoint bulge side."""
+    import math
+    from eprj3_thermo.parser import _sample_arc_points
+
+    r_exp = 5.0 * math.sqrt(2.0)
+    cases = [
+        (90.0, 5.0, 5.0, 5.0 - r_exp),     # CCW minor: center (5, +5), mid y = -2.071
+        (-90.0, 5.0, -5.0, -5.0 + r_exp),  # CW minor:  center (5, -5), mid y = +2.071
+        (270.0, 5.0, -5.0, -5.0 - r_exp),  # CCW major: center (5, -5), mid y = -12.071
+        (-270.0, 5.0, 5.0, 5.0 + r_exp),   # CW major:  center (5, +5), mid y = +12.071
+    ]
+    for ang, cx_exp, cy_exp, y_mid_exp in cases:
+        pts = _sample_arc_points(0.0, 0.0, 10.0, 0.0, ang, max_seg_deg=10.0)
+        end_x, end_y = pts[-1]
+        assert math.hypot(end_x - 10.0, end_y - 0.0) < 1e-6, f"Endpoint mismatch for angle={ang}"
+        for px, py in pts:
+            assert abs(math.hypot(px - cx_exp, py - cy_exp) - r_exp) < 1e-6
+        # Check midpoint lies near expected (5.0, y_mid_exp)
+        mid_pt = min(pts, key=lambda p: abs(p[0] - 5.0))
+        assert abs(mid_pt[1] - y_mid_exp) < 0.05, f"Wrong side for angle={ang}: got {mid_pt}, exp y={y_mid_exp}"
+
+
+def test_board_outline_fallback_from_layer11_circle_and_full_arc(tmp_path: Path) -> None:
+    """Verify layer-11 CIRCLE and 360-degree full-circle ARC both reconstruct closed circular outlines."""
+    def rec(rtype: str, rid: str, tk: int, payload: dict) -> str:
+        return json.dumps({"type": rtype, "id": rid, "ticket": tk}) + "||" + json.dumps(payload) + "|"
+
+    base = [
+        json.dumps({"type": "DOCHEAD", "ticket": 1}) + "||" + json.dumps({"docType": "PCB"}) + "|",
+        rec("LAYER", '["LAYER",1]', 2, {"layerId": 1, "layerType": "TOP", "layerName": "Top", "use": True}),
+        rec("LAYER", '["LAYER",2]', 3, {"layerId": 2, "layerType": "BOTTOM", "layerName": "Bottom", "use": True}),
+        rec("LAYER_PHYS", '["LAYER_PHYS",1]', 4, {"thickness": 1.378, "zIndex": 1000}),
+        rec("LAYER_PHYS", '["LAYER_PHYS",2]', 5, {"thickness": 1.378, "zIndex": 9000}),
+    ]
+
+    # 1. CIRCLE record (radius 500 mil = 12.7 mm => diameter 25.4 mm)
+    c_epcb = tmp_path / "circle.epcb2"
+    c_epcb.write_text(
+        "\n".join(base + [rec("CIRCLE", "c1", 6, {"layerId": 11, "centerX": 500, "centerY": 500, "radius": 500})]),
+        encoding="utf-8",
+    )
+    bp_c = parse_board_physics(c_epcb)
+    assert len(bp_c["board"]["outline_mm"]) == 36
+    assert abs(bp_c["board"]["bbox_mm"]["width"] - 25.4) < 0.05
+    assert abs(bp_c["board"]["bbox_mm"]["height"] - 25.4) < 0.05
+
+    # 2. 360-degree ARC record with center & start point
+    a_epcb = tmp_path / "full_arc.epcb2"
+    a_epcb.write_text(
+        "\n".join(
+            base
+            + [
+                rec(
+                    "ARC",
+                    "a1",
+                    6,
+                    {"layerId": 11, "centerX": 500, "centerY": 500, "startX": 1000, "startY": 500, "endX": 1000, "endY": 500, "angle": 360},
+                )
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bp_a = parse_board_physics(a_epcb)
+    assert len(bp_a["board"]["outline_mm"]) == 36
+    assert abs(bp_a["board"]["bbox_mm"]["width"] - 25.4) < 0.05
