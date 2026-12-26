@@ -52,6 +52,7 @@ class BoardGrid:
     diel_thick_m: list[float]
     layer_z_m: list[float]
     vias_grid: list[dict[str, Any]]
+    pth_barrels_grid: list[dict[str, Any]]
 
 
 def _parse_log_sections(text: str) -> list[dict[str, Any]]:
@@ -217,6 +218,71 @@ def _decode_single_path(path: list[Any], scale_to_mm: float) -> list[tuple[float
         else:
             i += 1
     return [(px * scale_to_mm, py * scale_to_mm) for px, py in pts]
+
+
+def _parse_hole_spec_mm(
+    hole: dict[str, Any] | None,
+    pad_angle_deg: float = 0.0,
+    rel_angle_deg: float = 0.0,
+    is_bottom: bool = False,
+) -> dict[str, Any] | None:
+    """Parse EasyEDA pad hole (round or slotted) into normalized mm dimensions & world axis angle."""
+    if not isinstance(hole, dict):
+        return None
+    w_raw = hole.get("width")
+    h_raw = hole.get("height", hole.get("length", hole.get("slotLength")))
+    w_mm = float(w_raw) * MIL_TO_MM if w_raw is not None else 0.0
+    h_mm = float(h_raw) * MIL_TO_MM if h_raw is not None else w_mm
+    if w_mm <= 0.0 and h_mm <= 0.0:
+        return None
+    if w_mm <= 0.0:
+        w_mm = h_mm
+    if h_mm <= 0.0:
+        h_mm = w_mm
+    minor_mm = min(w_mm, h_mm)
+    major_mm = max(w_mm, h_mm)
+    is_slot = (major_mm - minor_mm) > 1e-3 or str(hole.get("holeType", "")).upper() == "SLOT"
+    # Equivalent circular diameter preserving barrel perimeter: P = pi*W + 2*(L-W) => d_eq = W + 2*(L-W)/pi
+    eq_dia_mm = minor_mm + (2.0 * (major_mm - minor_mm) / math.pi) if is_slot else minor_mm
+    local_ang = float(hole.get("angle", hole.get("rotation", 0.0)) or 0.0)
+    if is_bottom:
+        local_ang = -local_ang
+    hole_angle = pad_angle_deg + rel_angle_deg + local_ang
+    return {
+        "width_mm": round(w_mm, 5),
+        "height_mm": round(h_mm, 5),
+        "minor_mm": round(minor_mm, 5),
+        "major_mm": round(major_mm, 5),
+        "eq_barrel_dia_mm": round(eq_dia_mm, 5),
+        "angle_deg": round(hole_angle, 3),
+        "is_slot": is_slot,
+    }
+
+
+def hole_capsule_mm(hole: dict[str, Any]) -> tuple[float, float, float, float, float]:
+    """Return capsule endpoints (x0, y0, x1, y1) and radius (mm) for a round or slotted hole."""
+    cx, cy = float(hole["center_mm"][0]), float(hole["center_mm"][1])
+    w_mm = float(hole.get("width_mm") or hole.get("hole_width_mm") or 0.0)
+    h_mm = float(hole.get("height_mm") or hole.get("hole_height_mm") or 0.0)
+    if w_mm <= 0.0 and h_mm <= 0.0:
+        d = float(hole.get("diameter_mm") or hole.get("plated_hole_mm") or 0.0)
+        return cx, cy, cx, cy, 0.5 * d
+    if w_mm <= 0.0:
+        w_mm = h_mm
+    if h_mm <= 0.0:
+        h_mm = w_mm
+    minor_mm = min(w_mm, h_mm)
+    major_mm = max(w_mm, h_mm)
+    r = 0.5 * minor_mm
+    half_span = 0.5 * max(0.0, major_mm - minor_mm)
+    if half_span <= 1e-4:
+        return cx, cy, cx, cy, r
+    base_ang = float(hole.get("angle_deg", hole.get("hole_angle_deg", 0.0)) or 0.0)
+    axis_ang = base_ang + (90.0 if h_mm > w_mm else 0.0)
+    rad = math.radians(axis_ang)
+    dx = half_span * math.cos(rad)
+    dy = half_span * math.sin(rad)
+    return cx - dx, cy - dy, cx + dx, cy + dy, r
 
 
 def _pad_polygon_mm(
@@ -547,28 +613,42 @@ def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
         lid = int(v.get("layerId", 1))
         cx = float(v["centerX"]) * MIL_TO_MM
         cy = float(v["centerY"]) * MIL_TO_MM
-        hole = v.get("hole")
+        ang = float(v.get("padAngle", 0.0))
+        rel_ang = float(v.get("relativeAngle", 0.0))
         plated = bool(v.get("plated", True))
-        hole_mm = round(float(hole["width"]) * MIL_TO_MM, 5) if hole and hole.get("width") else 0.0
-        if hole_mm > 0 and not plated:
-            npth_holes.append({"id": rid, "center_mm": [round(cx, 5), round(cy, 5)], "diameter_mm": hole_mm})
+        hspec = _parse_hole_spec_mm(v.get("hole"), pad_angle_deg=ang, rel_angle_deg=rel_ang)
+        if hspec and not plated:
+            npth_holes.append(
+                {
+                    "id": rid,
+                    "center_mm": [round(cx, 5), round(cy, 5)],
+                    "diameter_mm": hspec["major_mm"],
+                    "width_mm": hspec["width_mm"],
+                    "height_mm": hspec["height_mm"],
+                    "angle_deg": hspec["angle_deg"],
+                    "is_slot": hspec["is_slot"],
+                }
+            )
         layers = copper_layer_ids if lid == 12 else ([lid] if lid in copper_layer_set else [])
         if not layers:
             continue
-        ang = float(v.get("padAngle", 0.0))
         poly = _pad_polygon_mm(cx, cy, v.get("defaultPad", {}), ang)
-        pads.append(
-            {
-                "id": rid,
-                "component": None,
-                "num": str(v.get("num", "")),
-                "net": v.get("netName", ""),
-                "layers": layers,
-                "center_mm": [round(cx, 5), round(cy, 5)],
-                "plated_hole_mm": hole_mm if plated else 0.0,
-                "polygon_mm": [[round(x, 5), round(y, 5)] for x, y in poly],
-            }
-        )
+        pad_entry: dict[str, Any] = {
+            "id": rid,
+            "component": None,
+            "num": str(v.get("num", "")),
+            "net": v.get("netName", ""),
+            "layers": layers,
+            "center_mm": [round(cx, 5), round(cy, 5)],
+            "plated_hole_mm": hspec["eq_barrel_dia_mm"] if (hspec and plated) else 0.0,
+            "polygon_mm": [[round(x, 5), round(y, 5)] for x, y in poly],
+        }
+        if hspec:
+            pad_entry["hole_width_mm"] = hspec["width_mm"]
+            pad_entry["hole_height_mm"] = hspec["height_mm"]
+            pad_entry["hole_angle_deg"] = hspec["angle_deg"]
+            pad_entry["hole_is_slot"] = hspec["is_slot"]
+        pads.append(pad_entry)
 
     comp_attrs: dict[str, dict[str, str]] = {}
     for v in live.get("ATTR", {}).values():
@@ -643,8 +723,6 @@ def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
                 layers = [mapped] if mapped in copper_layer_set else []
             else:
                 layers = [plid] if plid in copper_layer_set else []
-            if not layers:
-                continue
             lx = float(pv.get("centerX", 0.0))
             ly = float(pv.get("centerY", 0.0))
             pang = float(pv.get("padAngle", 0.0))
@@ -654,24 +732,47 @@ def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
             wx = (cx0 + lx * ca - ly * sa) * MIL_TO_MM
             wy = (cy0 + lx * sa + ly * ca) * MIL_TO_MM
             pnum, pnet = pad_net_map.get(pid, (str(pv.get("num", "")), str(pv.get("netName", ""))))
-            hole = pv.get("hole")
+            rel_ang = float(pv.get("relativeAngle", 0.0))
+            if is_bottom:
+                rel_ang = -rel_ang
             plated = bool(pv.get("plated", True))
-            hole_mm = round(float(hole["width"]) * MIL_TO_MM, 5) if hole and hole.get("width") else 0.0
-            if hole_mm > 0 and not plated:
-                npth_holes.append({"id": f"{cid}:{pid}", "center_mm": [round(wx, 5), round(wy, 5)], "diameter_mm": hole_mm})
-            poly = _pad_polygon_mm(wx, wy, pv.get("defaultPad", {}), cang + pang)
-            pads.append(
-                {
-                    "id": f"{cid}:{pid}",
-                    "component": desig,
-                    "num": pnum,
-                    "net": pnet,
-                    "layers": layers,
-                    "center_mm": [round(wx, 5), round(wy, 5)],
-                    "plated_hole_mm": hole_mm if plated else 0.0,
-                    "polygon_mm": [[round(x, 5), round(y, 5)] for x, y in poly],
-                }
+            hspec = _parse_hole_spec_mm(
+                pv.get("hole"),
+                pad_angle_deg=cang + pang,
+                rel_angle_deg=rel_ang,
+                is_bottom=is_bottom,
             )
+            if hspec and not plated:
+                npth_holes.append(
+                    {
+                        "id": f"{cid}:{pid}",
+                        "center_mm": [round(wx, 5), round(wy, 5)],
+                        "diameter_mm": hspec["major_mm"],
+                        "width_mm": hspec["width_mm"],
+                        "height_mm": hspec["height_mm"],
+                        "angle_deg": hspec["angle_deg"],
+                        "is_slot": hspec["is_slot"],
+                    }
+                )
+            if not layers:
+                continue
+            poly = _pad_polygon_mm(wx, wy, pv.get("defaultPad", {}), cang + pang)
+            pad_entry = {
+                "id": f"{cid}:{pid}",
+                "component": desig,
+                "num": pnum,
+                "net": pnet,
+                "layers": layers,
+                "center_mm": [round(wx, 5), round(wy, 5)],
+                "plated_hole_mm": hspec["eq_barrel_dia_mm"] if (hspec and plated) else 0.0,
+                "polygon_mm": [[round(x, 5), round(y, 5)] for x, y in poly],
+            }
+            if hspec:
+                pad_entry["hole_width_mm"] = hspec["width_mm"]
+                pad_entry["hole_height_mm"] = hspec["height_mm"]
+                pad_entry["hole_angle_deg"] = hspec["angle_deg"]
+                pad_entry["hole_is_slot"] = hspec["is_slot"]
+            pads.append(pad_entry)
 
     # 5. Pours (POUR + matched POURED with fill & stroke support), Copper FILL, TEARDROP, Keepout REGION
     pours: list[dict[str, Any]] = []
@@ -1072,16 +1173,39 @@ def build_board_grid(
                 hw, xs_mm, ys_mm, copper_mask[li], supercover=False,
             )
 
+    pth_barrels_grid: list[dict[str, Any]] = []
     for pad in board_data.get("pads", []):
-        pm = rasterize_polygon_evenodd([pad["polygon_mm"]], xs_mm, ys_mm)
+        poly = pad.get("polygon_mm") or []
+        pm = rasterize_polygon_evenodd([poly], xs_mm, ys_mm) if len(poly) >= 3 else np.zeros((ny, nx), dtype=bool)
         if not np.any(pm):
             ix = int(np.clip(round((pad["center_mm"][0] - float(xs_mm[0])) / grid_mm), 0, nx - 1))
             iy = int(np.clip(round((pad["center_mm"][1] - float(ys_mm[0])) / grid_mm), 0, ny - 1))
             pm[iy, ix] = True
+        p_layer_indices: list[int] = []
         for lid in pad["layers"]:
             li = layer_idx_map.get(int(lid))
             if li is not None:
                 copper_mask[li] |= pm
+                p_layer_indices.append(li)
+        pth_d = float(pad.get("plated_hole_mm", 0.0) or 0.0)
+        uniq_layers = sorted(set(p_layer_indices))
+        if pth_d > 0.0 and len(uniq_layers) >= 2:
+            px, py = float(pad["center_mm"][0]), float(pad["center_mm"][1])
+            ix = int(np.clip(round((px - float(xs_mm[0])) / grid_mm), 0, nx - 1))
+            iy = int(np.clip(round((py - float(ys_mm[0])) / grid_mm), 0, ny - 1))
+            for li in uniq_layers:
+                copper_mask[li, iy, ix] = True
+            pth_barrels_grid.append(
+                {
+                    "kind": "pth_pad",
+                    "ix": ix,
+                    "iy": iy,
+                    "center_mm": [px, py],
+                    "net": pad.get("net", ""),
+                    "hole_mm": pth_d,
+                    "layer_indices": uniq_layers,
+                }
+            )
 
     all_vias = list(board_data.get("vias", [])) + list(extra_vias or [])
     vias_grid: list[dict[str, Any]] = []
@@ -1107,16 +1231,22 @@ def build_board_grid(
         for li in v_layers:
             rasterize_segment_capsule(vx, vy, vx, vy, r, xs_mm, ys_mm, copper_mask[li], supercover=False)
 
-    # Via keepout mask: PROHIBIT VIA/ALL regions + NPTH mounting holes
+    # Via keepout mask: PROHIBIT VIA/ALL regions + NPTH mounting/slotted holes + slotted PTH holes
     keepout_via_mask = np.zeros((ny, nx), dtype=bool)
     for ko in board_data.get("keepouts", []):
-        proh = ko.get("prohibit", [])
+        proh = [str(p).upper() for p in (ko.get("prohibit") or [])]
         if any(p in ("VIA", "ALL", "ROUTE", "WIRE", "COPPER") for p in proh) or not proh:
             keepout_via_mask |= rasterize_polygon_evenodd(ko["rings_mm"], xs_mm, ys_mm)
     for hole in board_data.get("npth_holes", []):
-        hx, hy = hole["center_mm"]
-        r = 0.5 * float(hole["diameter_mm"])
-        rasterize_segment_capsule(hx, hy, hx, hy, r, xs_mm, ys_mm, keepout_via_mask, supercover=False)
+        x0, y0, x1, y1, r = hole_capsule_mm(hole)
+        rasterize_segment_capsule(x0, y0, x1, y1, r, xs_mm, ys_mm, keepout_via_mask, supercover=False)
+    for pad in board_data.get("pads", []):
+        if pad.get("hole_is_slot") or (
+            pad.get("hole_width_mm") and pad.get("hole_height_mm")
+            and abs(float(pad["hole_width_mm"]) - float(pad["hole_height_mm"])) > 1e-3
+        ):
+            x0, y0, x1, y1, r = hole_capsule_mm(pad)
+            rasterize_segment_capsule(x0, y0, x1, y1, r, xs_mm, ys_mm, keepout_via_mask, supercover=False)
 
     copper_mask &= board_mask[None, :, :]
     cu_thick_m, diel_thick_m, layer_z_m = _extract_stackup_thicknesses(board_data, copper_oz_override)
@@ -1140,6 +1270,7 @@ def build_board_grid(
         diel_thick_m=diel_thick_m,
         layer_z_m=layer_z_m,
         vias_grid=vias_grid,
+        pth_barrels_grid=pth_barrels_grid,
     )
 
 
@@ -1175,21 +1306,48 @@ def rasterize_net_mask(
                 hw, xs_mm, ys_mm, mask[li], supercover=supercover,
             )
 
+    net_vias: list[dict[str, Any]] = []
     for pad in board_data.get("pads", []):
         if pad.get("net") != target_net:
             continue
-        pm = rasterize_polygon_evenodd([pad["polygon_mm"]], xs_mm, ys_mm)
+        poly = pad.get("polygon_mm") or []
+        pm = (
+            rasterize_polygon_evenodd([poly], xs_mm, ys_mm)
+            if len(poly) >= 3
+            else np.zeros((grid.ny, grid.nx), dtype=bool)
+        )
         if not np.any(pm):
             ix = int(np.clip(round((pad["center_mm"][0] - float(xs_mm[0])) / grid.grid_mm), 0, grid.nx - 1))
             iy = int(np.clip(round((pad["center_mm"][1] - float(ys_mm[0])) / grid.grid_mm), 0, grid.ny - 1))
             pm[iy, ix] = True
+        p_layer_indices: list[int] = []
         for lid in pad["layers"]:
             li = grid.layer_idx_map.get(int(lid))
             if li is not None:
                 mask[li] |= pm
+                p_layer_indices.append(li)
+        # Multi-layer plated through-hole pad provides a vertical copper barrel
+        pth_d = float(pad.get("plated_hole_mm", 0.0) or 0.0)
+        uniq_layers = sorted(set(p_layer_indices))
+        if pth_d > 0.0 and len(uniq_layers) >= 2:
+            px, py = float(pad["center_mm"][0]), float(pad["center_mm"][1])
+            ix = int(np.clip(round((px - float(xs_mm[0])) / grid.grid_mm), 0, grid.nx - 1))
+            iy = int(np.clip(round((py - float(ys_mm[0])) / grid.grid_mm), 0, grid.ny - 1))
+            # Ensure center cell is active on all spanned layers so the vertical barrel always connects
+            for li in uniq_layers:
+                mask[li, iy, ix] = True
+            net_vias.append(
+                {
+                    "kind": "pth_pad",
+                    "ix": ix,
+                    "iy": iy,
+                    "hole_mm": pth_d,
+                    "via_mm": pth_d,
+                    "layer_indices": uniq_layers,
+                }
+            )
 
     all_vias = list(board_data.get("vias", [])) + list(extra_vias or [])
-    net_vias: list[dict[str, Any]] = []
     for via in all_vias:
         if via.get("net") != target_net:
             continue
@@ -1203,6 +1361,7 @@ def rasterize_net_mask(
         ] or list(range(grid.n_layers))
         net_vias.append(
             {
+                "kind": "via",
                 "ix": ix,
                 "iy": iy,
                 "hole_mm": float(via.get("hole_diameter_mm", 0.3)),
@@ -1255,7 +1414,12 @@ def rasterize_foreign_net_mask(
     for pad in board_data.get("pads", []):
         if pad.get("net") == target_net:
             continue
-        pm = rasterize_polygon_evenodd([pad["polygon_mm"]], xs_mm, ys_mm)
+        poly = pad.get("polygon_mm") or []
+        pm = (
+            rasterize_polygon_evenodd([poly], xs_mm, ys_mm)
+            if len(poly) >= 3
+            else np.zeros((grid.ny, grid.nx), dtype=bool)
+        )
         if not np.any(pm):
             ix = int(np.clip(round((pad["center_mm"][0] - float(xs_mm[0])) / grid.grid_mm), 0, grid.nx - 1))
             iy = int(np.clip(round((pad["center_mm"][1] - float(ys_mm[0])) / grid.grid_mm), 0, grid.ny - 1))

@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
-from eprj3_thermo.parser import rasterize_foreign_net_mask, rasterize_net_mask
+from eprj3_thermo.parser import hole_capsule_mm, rasterize_foreign_net_mask, rasterize_net_mask
 from eprj3_thermo.solver import CoupledSimulationResult, run_coupled_simulation
 
 
@@ -141,6 +141,15 @@ def _vector_foreign_clearance_ok(
             return False
 
     for pad in board_data.get("pads", []):
+        # Never place a thermal via inside any slotted PTH drill opening (even on the same net)
+        if pad.get("hole_is_slot") or (
+            pad.get("hole_width_mm")
+            and pad.get("hole_height_mm")
+            and abs(float(pad["hole_width_mm"]) - float(pad["hole_height_mm"])) > 1e-3
+        ):
+            x0, y0, x1, y1, hr = hole_capsule_mm(pad)
+            if _point_to_segment_dist_mm(vx, vy, x0, y0, x1, y1) < req + hr - 1e-6:
+                return False
         if pad.get("net") == target_net:
             continue
         poly = pad.get("polygon_mm") or []
@@ -176,9 +185,8 @@ def _vector_foreign_clearance_ok(
             return False
 
     for hole in board_data.get("npth_holes", []):
-        hx, hy = hole["center_mm"]
-        hr = 0.5 * float(hole.get("diameter_mm", 0.0))
-        if math.hypot(vx - hx, vy - hy) < req + hr - 1e-6:
+        x0, y0, x1, y1, hr = hole_capsule_mm(hole)
+        if _point_to_segment_dist_mm(vx, vy, x0, y0, x1, y1) < req + hr - 1e-6:
             return False
 
     return True
