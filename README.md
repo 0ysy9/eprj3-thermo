@@ -111,10 +111,10 @@ eprj3-thermo run fixtures/power_stage_2l/power_stage_2l.eprj3 \
   --config fixtures/power_stage_2l/sim_config_mcpcb.json \
   --out-dir out/case1_mcpcb
 
-# 案例 2：真实 4 层板 CH32H417 纯离线派生快照联算
-eprj3-thermo run fixtures/derived/ch32h417_board_physics.json \
+# 案例 2：真实 4 层板 CH32H417 纯离线派生快照联算（IR-Drop + 4 层热场 + 近场 |B|）
+eprj3-thermo solve fixtures/derived/ch32h417_board_physics.json \
   --config fixtures/derived/ch32h417_sim_config.json \
-  --out-dir out/case2_ch32h417
+  -o out/case2_ch32h417
 ```
 
 生成完成后，直接用浏览器以 `file://` 打开 `out/case1_fr4/thermal_emi_report.html` 即可交互查看温度场、压降/电流密度、近场 $|\mathbf{B}|$ 与 **优化前 / 优化后对比滑块**。
