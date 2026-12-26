@@ -203,8 +203,16 @@ def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
             "plan_and_writeback_vias",
             "get_default_sim_config",
         }
+        solve_props = tools_by_name["solve_electro_thermal_emi"]["inputSchema"]["properties"]
+        assert {"temp_dependent_cu", "cu_alpha_per_k"}.issubset(solve_props.keys())
         wb_props = tools_by_name["plan_and_writeback_vias"]["inputSchema"]["properties"]
-        assert {"hole_diameter_mm", "via_diameter_mm", "force"}.issubset(wb_props.keys())
+        assert {
+            "hole_diameter_mm",
+            "via_diameter_mm",
+            "force",
+            "temp_dependent_cu",
+            "cu_alpha_per_k",
+        }.issubset(wb_props.keys())
 
         # 3. Call get_default_sim_config
         send(
@@ -219,7 +227,7 @@ def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
         assert cfg_resp.get("id") == 3
         assert not cfg_resp["result"].get("isError", False)
 
-        # 4. Call solve_electro_thermal_emi on Case 1
+        # 4. Call solve_electro_thermal_emi on Case 1 (with optional temp_dependent_cu passthrough)
         sim_cfg = json.loads((CASE1 / "sim_config_fr4.json").read_text(encoding="utf-8"))
         send(
             {
@@ -232,6 +240,8 @@ def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
                         "input_path": str(CASE1 / "power_stage_2l.eprj3"),
                         "sim_config": sim_cfg,
                         "output_dir": str(tmp_path / "mcp_out"),
+                        "temp_dependent_cu": True,
+                        "cu_alpha_per_k": 0.00393,
                     },
                 },
             }
@@ -240,6 +250,9 @@ def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
         assert solve_resp.get("id") == 4
         assert not solve_resp["result"].get("isError", False)
         assert (tmp_path / "mcp_out" / "thermal_emi_report.html").exists()
+        mcp_summary = json.loads((tmp_path / "mcp_out" / "summary.json").read_text(encoding="utf-8"))
+        assert mcp_summary["electro_thermal_coupling"]["enabled"] is True
+        assert mcp_summary["electro_thermal_coupling"]["iterations"] >= 1
     finally:
         proc.stdin.close()
         proc.terminate()

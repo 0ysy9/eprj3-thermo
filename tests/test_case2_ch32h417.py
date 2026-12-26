@@ -22,6 +22,7 @@ def test_case2_ch32h417_four_layer_coupled_offline() -> None:
 
     assert res.summary["grid_shape"][2] == 4
     assert th["vias_applied"] == 250
+    assert th["pth_barrels_applied"] == 72
     assert th["energy_balance_rel_err"] < 1e-10
     assert th["T_top_max_c"] > 60.0
     assert th["T_bot_max_c"] > 50.0
