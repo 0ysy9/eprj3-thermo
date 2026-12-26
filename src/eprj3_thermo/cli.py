@@ -31,6 +31,7 @@ from eprj3_thermo.solver import (
     infer_default_heat_sources,
     merge_sim_config,
     run_coupled_simulation,
+    run_transient_thermal_simulation,
 )
 from eprj3_thermo.writeback import MANIFEST_FILENAME, writeback_thermal_vias
 
@@ -53,6 +54,10 @@ def _load_sim_config(args: argparse.Namespace, board_data: dict[str, Any] | None
         cfg["t_amb_c"] = args.t_amb
     if getattr(args, "temp_dependent_cu", False):
         cfg["temp_dependent_cu"] = True
+    if getattr(args, "nonlinear_convection", False):
+        cfg["nonlinear_convection"] = True
+    if getattr(args, "emissivity", None) is not None:
+        cfg["emissivity"] = args.emissivity
     if getattr(args, "auto_heat", False) and board_data is not None and not cfg.get("heat_sources"):
         cfg["heat_sources"] = infer_default_heat_sources(
             board_data, default_power_w=float(getattr(args, "auto_heat_w", 1.5))
@@ -265,6 +270,26 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_transient(args: argparse.Namespace) -> int:
+    bp = load_board_physics(args.input)
+    cfg = _load_sim_config(args, board_data=bp)
+    tr_res = run_transient_thermal_simulation(
+        bp,
+        sim_config=cfg,
+        duration_s=args.duration_s,
+        dt_s=args.dt_s,
+        load_mode=args.load_mode,
+        pulse_period_s=args.period_s,
+        duty_cycle=args.duty,
+    )
+    if args.output:
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(tr_res, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps(tr_res, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _cmd_mcp(_args: argparse.Namespace) -> int:
     from eprj3_thermo.mcp_server import run_stdio_server
 
@@ -285,6 +310,18 @@ def _add_sim_flags(p: argparse.ArgumentParser) -> None:
         action="store_true",
         default=False,
         help="Enable bidirectional temperature-dependent copper conductivity coupling",
+    )
+    p.add_argument(
+        "--nonlinear-convection",
+        action="store_true",
+        default=False,
+        help="Enable temperature-dependent natural convection + Stefan-Boltzmann radiation",
+    )
+    p.add_argument(
+        "--emissivity",
+        type=float,
+        default=None,
+        help="Surface hemispherical emissivity in [0, 1] for nonlinear radiation (default: 0.85)",
     )
     p.add_argument(
         "--auto-heat",
@@ -366,6 +403,20 @@ def build_parser() -> argparse.ArgumentParser:
     _add_opt_flags(p_sweep)
     p_sweep.add_argument("-o", "--out-dir", default=None, help="Output directory for sweep_summary.json & sweep_report.md")
     p_sweep.set_defaults(func=_cmd_sweep)
+
+    p_tr = sub.add_parser(
+        "transient",
+        help="Run 2.5D implicit Backward-Euler transient thermal response (step or pulsed duty load)",
+    )
+    p_tr.add_argument("input", help="Input .eprj3/.epcb2/.epro2 or board_physics.json")
+    _add_sim_flags(p_tr)
+    p_tr.add_argument("--duration-s", type=float, default=120.0, help="Total transient duration (s)")
+    p_tr.add_argument("--dt-s", type=float, default=5.0, help="Time step size (s)")
+    p_tr.add_argument("--load-mode", choices=["step", "pulse"], default="step", help="Power waveform mode")
+    p_tr.add_argument("--period-s", type=float, default=10.0, help="Pulse period (s) when --load-mode pulse")
+    p_tr.add_argument("--duty", type=float, default=0.5, help="Pulse duty cycle in (0, 1] when --load-mode pulse")
+    p_tr.add_argument("-o", "--output", default=None, help="Optional output JSON path for transient curves")
+    p_tr.set_defaults(func=_cmd_transient)
 
     p_mcp = sub.add_parser("mcp", help="Start lightweight stdio MCP server")
     p_mcp.set_defaults(func=_cmd_mcp)

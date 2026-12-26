@@ -184,6 +184,20 @@ def generate_markdown_report(
             ]
         )
 
+    nl = th.get("nonlinear_convection") or {}
+    if nl.get("enabled"):
+        nl_conv_cn = "已收敛" if nl.get("converged") else "达到最大迭代次数"
+        lines.extend(
+            [
+                "",
+                "### 非线性自然对流与热辐射耦合",
+                "",
+                f"- 表面发射率 $\\varepsilon = {nl.get('emissivity', 0.85)}$，迭代 `{nl.get('iterations', 0)}` 轮（**{nl_conv_cn}**，末轮最大格点温差 `{nl.get('max_last_delta_c', 0.0):.4f} °C`）",
+                f"- 顶面平均等效换热系数：对流 `{nl.get('h_conv_top_mean_w_m2k', 0.0):.2f}` + 辐射 `{nl.get('h_rad_top_mean_w_m2k', 0.0):.2f}` = **`{nl.get('h_eff_top_mean_w_m2k', 0.0):.2f} W/(m²·K)`**",
+                f"- 底面平均等效换热系数：对流 `{nl.get('h_conv_bot_mean_w_m2k', 0.0):.2f}` + 辐射 `{nl.get('h_rad_bot_mean_w_m2k', 0.0):.2f}` = **`{nl.get('h_eff_bot_mean_w_m2k', 0.0):.2f} W/(m²·K)`**",
+            ]
+        )
+
     if s["power_nets"]:
         lines.extend(
             [
@@ -658,6 +672,13 @@ if (et && et.enabled) {{
     `峰值温度 ${{escHtml(et.initial_T_top_max_c)}} → ${{escHtml(et.final_T_top_max_c)}} °C（${{et.delta_T_top_c >= 0 ? "+" : ""}}${{escHtml(et.delta_T_top_c)}} °C），` +
     `主网压降 ${{escHtml(et.initial_ir_drop_mv)}} → ${{escHtml(et.final_ir_drop_mv)}} mV（${{et.delta_ir_drop_mv >= 0 ? "+" : ""}}${{escHtml(et.delta_ir_drop_mv)}} mV）</div>`;
 }}
+const nl = sb.thermal && sb.thermal.nonlinear_convection;
+if (nl && nl.enabled) {{
+  const nlTxt = nl.converged ? "已收敛" : "达到最大迭代";
+  planHtml += `<div class="notice">非线性对流+热辐射（ε=${{escHtml(nl.emissivity)}}）：迭代 <b>${{escHtml(nl.iterations)}}</b> 轮（${{escHtml(nlTxt)}}），` +
+    `顶面平均等效 h = ${{escHtml(nl.h_conv_top_mean_w_m2k)}} + ${{escHtml(nl.h_rad_top_mean_w_m2k)}} = <b>${{escHtml(nl.h_eff_top_mean_w_m2k)}} W/(m²·K)</b>，` +
+    `底面平均等效 h = <b>${{escHtml(nl.h_eff_bot_mean_w_m2k)}} W/(m²·K)</b></div>`;
+}}
 if (DATA.writeback && DATA.writeback.status) {{
   planHtml += `<div class="notice">CLI 回写状态：<b>${{escHtml(DATA.writeback.status)}}</b>（ECO 第 ${{escHtml(DATA.writeback.eco_round || 1)}} 轮，删除 ${{escHtml(DATA.writeback.deleted_count || 0)}} / 新建 ${{escHtml(DATA.writeback.created_count || 0)}}，重开核验=${{escHtml(DATA.writeback.verified_reopen)}}，残留会话=${{escHtml(DATA.writeback.residual_active_sessions)}}）</div>`;
 }}
@@ -692,6 +713,7 @@ const bcRows = [
   ["顶/底对流换热系数", `${{bc.h_top_w_m2k}} / ${{bc.h_bot_w_m2k}} W/(m²·K)`],
   ["铜电导率 / 导热率", `${{bc.sigma_cu_s_m.toExponential(2)}} S/m · ${{bc.k_cu_w_mk}} W/(m·K)`],
   ["铜电导率温度修正", bc.temp_dependent_cu ? `开启 (α=${{bc.cu_alpha_per_k}} K⁻¹)` : "关闭 (20 °C 恒定)"],
+  ["非线性对流与热辐射", (nl && nl.enabled) ? `开启 (ε=${{nl.emissivity}}, h_top=${{nl.h_eff_top_mean_w_m2k}} W/m²·K)` : "关闭 (常数 h)"],
   ["FR-4 导热 (XY / Z)", `${{bc.k_fr4_xy_w_mk}} / ${{bc.k_fr4_z_w_mk}} W/(m·K)`],
   ["铝基板介质 / 铝基", `${{bc.mcpcb_diel_thick_mm}} mm (${{bc.mcpcb_diel_k_w_mk}} W/m·K) · ${{bc.mcpcb_al_thick_mm}} mm Al`],
   ["过孔镀铜壁厚", `${{bc.via_plating_um}} μm`],
