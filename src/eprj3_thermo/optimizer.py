@@ -119,9 +119,28 @@ def _vector_foreign_clearance_ok(
     target_net: str,
     via_radius_mm: float,
     clearance_mm: float,
+    board_edge_margin_mm: float = 0.0,
 ) -> bool:
-    """Exact vector-level safety double-check against all foreign-net tracks, pads, vias, pours, fills, keepouts, and NPTH."""
+    """Exact vector-level safety double-check against all foreign-net copper, keepouts, drills, and board/cutout edges."""
     req = via_radius_mm + clearance_mm
+
+    if board_edge_margin_mm > 0.0:
+        board_info = board_data.get("board") or {}
+        edge_req = via_radius_mm + board_edge_margin_mm
+        edge_rings: list[list[list[float]]] = []
+        outline = board_info.get("outline_mm") or []
+        if len(outline) >= 3:
+            edge_rings.append(outline)
+        for cutout in board_info.get("cutouts_mm") or []:
+            if len(cutout) >= 3:
+                edge_rings.append(cutout)
+        for ring in edge_rings:
+            n = len(ring)
+            for i in range(n):
+                x0, y0 = float(ring[i][0]), float(ring[i][1])
+                x1, y1 = float(ring[(i + 1) % n][0]), float(ring[(i + 1) % n][1])
+                if _point_to_segment_dist_mm(vx, vy, x0, y0, x1, y1) < edge_req - 1e-6:
+                    return False
 
     for trk in board_data.get("tracks", []):
         if trk.get("net") == target_net:
@@ -353,7 +372,11 @@ def plan_thermal_vias(
         dist_foreign_mm = distance_transform_edt(~foreign_2d) * grid.grid_mm
     else:
         dist_foreign_mm = np.full((grid.ny, grid.nx), 1e6, dtype=np.float64)
-    dist_edge_mm = distance_transform_edt(grid.board_mask) * grid.grid_mm
+    padded_board = np.pad(grid.board_mask, 1, mode="constant", constant_values=False)
+    dist_edge_mm = np.maximum(
+        0.0,
+        (distance_transform_edt(padded_board)[1:-1, 1:-1] - 0.5) * grid.grid_mm,
+    )
 
     # Hotspot region on Top layer: cells above threshold (or top-20% temp rise if force=True)
     if force and t_max < t_threshold_c:
@@ -463,21 +486,29 @@ def plan_thermal_vias(
 
     planned: list[dict[str, Any]] = []
     placed_xy: list[tuple[float, float]] = []
-    min_spacing = pitch_mm * 0.92
+    eff_min_spacing = max(pitch_mm * 0.92, via_diameter_mm + 0.15)
     all_copper_ids = [int(c["layer_id"]) for c in board_data["copper_layers"]]
 
     for cand_list in (lattice_cands, safe_cells_sorted):
         for has_bot, temp_c, vx, vy in cand_list:
             if len(planned) >= max_vias:
                 break
-            if any(math.hypot(vx - ox, vy - oy) < min_spacing for ox, oy in placed_xy):
+            if any(math.hypot(vx - ox, vy - oy) < eff_min_spacing for ox, oy in placed_xy):
                 continue
             if any(
-                math.hypot(vx - ex, vy - ey) < max(min_spacing * 0.9, via_r + ex_r + 0.15)
+                math.hypot(vx - ex, vy - ey) < max(eff_min_spacing * 0.9, via_r + ex_r + 0.15)
                 for ex, ey, ex_r in existing_vias_xyr
             ):
                 continue
-            if not _vector_foreign_clearance_ok(vx, vy, board_data, target_net, via_r, clearance_mm):
+            if not _vector_foreign_clearance_ok(
+                vx,
+                vy,
+                board_data,
+                target_net,
+                via_r,
+                clearance_mm,
+                board_edge_margin_mm=board_edge_margin_mm,
+            ):
                 continue
             placed_xy.append((vx, vy))
             planned.append(
@@ -513,7 +544,13 @@ def plan_thermal_vias(
         1
         for v in planned
         if not _vector_foreign_clearance_ok(
-            v["center_mm"][0], v["center_mm"][1], board_data, target_net, via_r, clearance_mm
+            v["center_mm"][0],
+            v["center_mm"][1],
+            board_data,
+            target_net,
+            via_r,
+            clearance_mm,
+            board_edge_margin_mm=board_edge_margin_mm,
         )
     )
 

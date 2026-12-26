@@ -1145,9 +1145,15 @@ def _rasterize_pour_item(
     if sw > 0.0 or not pour.get("fill", True):
         hw = 0.5 * max(sw, 0.15)
         for ring in pour["rings_mm"]:
-            for k in range(len(ring) - 1):
+            n = len(ring)
+            for k in range(n - 1):
                 rasterize_segment_capsule(
                     ring[k][0], ring[k][1], ring[k + 1][0], ring[k + 1][1],
+                    hw, xs, ys, target_mask, supercover=supercover,
+                )
+            if n >= 3 and math.hypot(ring[-1][0] - ring[0][0], ring[-1][1] - ring[0][1]) > 1e-9:
+                rasterize_segment_capsule(
+                    ring[-1][0], ring[-1][1], ring[0][0], ring[0][1],
                     hw, xs, ys, target_mask, supercover=supercover,
                 )
 
