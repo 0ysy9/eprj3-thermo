@@ -28,6 +28,83 @@ def _point_to_segment_dist_mm(
     return math.hypot(px - (x0 + t * vx), py - (y0 + t * vy))
 
 
+def _polygon_rings_clearance_ok(
+    vx: float,
+    vy: float,
+    rings_mm: list[list[list[float]]],
+    req_mm: float,
+    is_fill: bool = True,
+    stroke_half_w: float = 0.0,
+) -> bool:
+    """Exact edge-distance + even-odd point-in-polygon check for filled/stroked multi-ring polygons."""
+    if not rings_mm:
+        return True
+    eff_req = req_mm + max(0.0, stroke_half_w)
+
+    # Fast combined bounding-box rejection across all rings
+    xmin = ymin = math.inf
+    xmax = ymax = -math.inf
+    for ring in rings_mm:
+        for pt in ring:
+            x, y = float(pt[0]), float(pt[1])
+            if x < xmin:
+                xmin = x
+            if x > xmax:
+                xmax = x
+            if y < ymin:
+                ymin = y
+            if y > ymax:
+                ymax = y
+    if vx < xmin - eff_req or vx > xmax + eff_req or vy < ymin - eff_req or vy > ymax + eff_req:
+        return True
+
+    inside_evenodd = False
+    for ring in rings_mm:
+        n = len(ring)
+        if n < 2:
+            continue
+        if is_fill and n >= 3:
+            for i in range(n):
+                x0, y0 = float(ring[i][0]), float(ring[i][1])
+                x1, y1 = float(ring[(i + 1) % n][0]), float(ring[(i + 1) % n][1])
+                if _point_to_segment_dist_mm(vx, vy, x0, y0, x1, y1) < req_mm - 1e-6:
+                    return False
+                if (y0 > vy) != (y1 > vy):
+                    x_int = x0 + (vy - y0) * (x1 - x0) / (y1 - y0)
+                    if vx < x_int:
+                        inside_evenodd = not inside_evenodd
+        if (not is_fill) or stroke_half_w > 0.0:
+            edge_req = req_mm + stroke_half_w
+            for i in range(n - 1):
+                x0, y0 = float(ring[i][0]), float(ring[i][1])
+                x1, y1 = float(ring[i + 1][0]), float(ring[i + 1][1])
+                if _point_to_segment_dist_mm(vx, vy, x0, y0, x1, y1) < edge_req - 1e-6:
+                    return False
+
+    if is_fill and inside_evenodd:
+        return False
+    return True
+
+
+def _pad_fallback_radius_mm(pad: dict[str, Any]) -> float:
+    """Compute conservative circumradius (mm) when pad polygon_mm is absent."""
+    if pad.get("width_mm") is not None and pad.get("height_mm") is not None:
+        return 0.5 * math.hypot(float(pad["width_mm"]), float(pad["height_mm"]))
+    if pad.get("size_mm") and len(pad["size_mm"]) == 2:
+        return 0.5 * math.hypot(float(pad["size_mm"][0]), float(pad["size_mm"][1]))
+    if pad.get("diameter_mm") is not None:
+        return 0.5 * float(pad["diameter_mm"])
+    dpad = pad.get("defaultPad")
+    if isinstance(dpad, dict) and dpad.get("width") is not None:
+        w_mm = float(dpad["width"]) * 0.0254
+        h_mm = float(dpad.get("height", dpad["width"])) * 0.0254
+        return 0.5 * math.hypot(w_mm, h_mm)
+    hole_mm = float(pad.get("plated_hole_mm") or 0.0)
+    if hole_mm > 0.0:
+        return 0.5 * hole_mm + 0.35
+    return 0.5
+
+
 def _vector_foreign_clearance_ok(
     vx: float,
     vy: float,
@@ -36,7 +113,7 @@ def _vector_foreign_clearance_ok(
     via_radius_mm: float,
     clearance_mm: float,
 ) -> bool:
-    """Exact vector-level safety double-check against all foreign-net tracks, pads, and vias."""
+    """Exact vector-level safety double-check against all foreign-net tracks, pads, vias, pours, fills, keepouts, and NPTH."""
     req = via_radius_mm + clearance_mm
 
     for trk in board_data.get("tracks", []):
@@ -61,33 +138,35 @@ def _vector_foreign_clearance_ok(
             continue
         poly = pad.get("polygon_mm") or []
         if len(poly) >= 3:
-            pts = np.asarray(poly, dtype=np.float64)
-            # Bounding box quick reject
-            if (
-                vx < pts[:, 0].min() - req
-                or vx > pts[:, 0].max() + req
-                or vy < pts[:, 1].min() - req
-                or vy > pts[:, 1].max() + req
-            ):
-                continue
-            # Check edge distances + point-in-polygon
-            inside = False
-            n = len(poly)
-            for i in range(n):
-                x0, y0 = poly[i]
-                x1, y1 = poly[(i + 1) % n]
-                if _point_to_segment_dist_mm(vx, vy, x0, y0, x1, y1) < req - 1e-6:
-                    return False
-                if (y0 > vy) != (y1 > vy):
-                    x_int = x0 + (vy - y0) * (x1 - x0) / (y1 - y0)
-                    if vx < x_int:
-                        inside = not inside
-            if inside:
+            if not _polygon_rings_clearance_ok(vx, vy, [poly], req, is_fill=True):
                 return False
         else:
             cx, cy = pad["center_mm"]
-            if math.hypot(vx - cx, vy - cy) < req + 0.5:
+            pad_r = _pad_fallback_radius_mm(pad)
+            if math.hypot(vx - cx, vy - cy) < req + pad_r - 1e-6:
                 return False
+
+    # Foreign-net pours, fills, and teardrops across all copper layers
+    for pour in board_data.get("pours", []):
+        if pour.get("net") == target_net:
+            continue
+        rings = pour.get("rings_mm") or []
+        if not rings:
+            continue
+        is_fill = bool(pour.get("fill", True))
+        sw_mm = float(pour.get("stroke_width_mm", 0.0) or 0.0)
+        stroke_hw = 0.5 * sw_mm if sw_mm > 0.0 else (0.075 if not is_fill else 0.0)
+        if not _polygon_rings_clearance_ok(vx, vy, rings, req, is_fill=is_fill, stroke_half_w=stroke_hw):
+            return False
+
+    # Keepout / prohibit regions affecting vias or copper
+    for ko in board_data.get("keepouts", []):
+        proh = [str(p).upper() for p in (ko.get("prohibit") or [])]
+        if proh and not any(p in ("VIA", "ALL", "ROUTE", "WIRE", "COPPER") for p in proh):
+            continue
+        rings = ko.get("rings_mm") or []
+        if rings and not _polygon_rings_clearance_ok(vx, vy, rings, req, is_fill=True):
+            return False
 
     for hole in board_data.get("npth_holes", []):
         hx, hy = hole["center_mm"]
@@ -264,11 +343,19 @@ def plan_thermal_vias(
         for v in board_data.get("vias", [])
     ]
 
-    # 3. Generate regular pitch lattice anchored at hotspot peak + fallback scan of safe cells
+    # 3. Generate regular pitch lattice anchored at hotspot peak (preferring bottom same-net copper)
+    bottom_same_net = target_mask[-1]
     ys_s, xs_s = np.nonzero(safe_mask)
-    peak_local = int(np.argmax(T_top[ys_s, xs_s]))
-    anchor_x = float(grid.xs_mm[xs_s[peak_local]])
-    anchor_y = float(grid.ys_mm[ys_s[peak_local]])
+    safe_with_bot = safe_mask & bottom_same_net
+    if np.any(safe_with_bot):
+        ys_b, xs_b = np.nonzero(safe_with_bot)
+        peak_local = int(np.argmax(T_top[ys_b, xs_b]))
+        anchor_x = float(grid.xs_mm[xs_b[peak_local]])
+        anchor_y = float(grid.ys_mm[ys_b[peak_local]])
+    else:
+        peak_local = int(np.argmax(T_top[ys_s, xs_s]))
+        anchor_x = float(grid.xs_mm[xs_s[peak_local]])
+        anchor_y = float(grid.ys_mm[ys_s[peak_local]])
 
     xmin_s, xmax_s = float(grid.xs_mm[xs_s].min()), float(grid.xs_mm[xs_s].max())
     ymin_s, ymax_s = float(grid.ys_mm[ys_s].min()), float(grid.ys_mm[ys_s].max())
@@ -278,7 +365,7 @@ def plan_thermal_vias(
     ky_lo = int(math.floor((ymin_s - anchor_y) / pitch_mm))
     ky_hi = int(math.ceil((ymax_s - anchor_y) / pitch_mm))
 
-    lattice_cands: list[tuple[float, float, float]] = []
+    lattice_cands: list[tuple[int, float, float, float]] = []
     for kx in range(kx_lo, kx_hi + 1):
         cx = anchor_x + kx * pitch_mm
         ix = int(round((cx - float(grid.xs_mm[0])) / grid.grid_mm))
@@ -290,14 +377,23 @@ def plan_thermal_vias(
             if not (0 <= iy < grid.ny):
                 continue
             if safe_mask[iy, ix]:
-                lattice_cands.append((float(T_top[iy, ix]), cx, cy))
+                has_bot = 1 if bottom_same_net[iy, ix] else 0
+                lattice_cands.append((has_bot, float(T_top[iy, ix]), cx, cy))
 
-    lattice_cands.sort(key=lambda item: item[0], reverse=True)
+    lattice_cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
-    # Also append highest-T safe grid cells as fallback in case lattice misses tight pockets
+    # Also append highest-T safe grid cells (preferring bottom same-net copper) as fallback
     safe_cells_sorted = sorted(
-        [(float(T_top[iy, ix]), float(grid.xs_mm[ix]), float(grid.ys_mm[iy])) for iy, ix in zip(ys_s.tolist(), xs_s.tolist())],
-        key=lambda item: item[0],
+        [
+            (
+                1 if bottom_same_net[iy, ix] else 0,
+                float(T_top[iy, ix]),
+                float(grid.xs_mm[ix]),
+                float(grid.ys_mm[iy]),
+            )
+            for iy, ix in zip(ys_s.tolist(), xs_s.tolist())
+        ],
+        key=lambda item: (item[0], item[1]),
         reverse=True,
     )
 
@@ -307,7 +403,7 @@ def plan_thermal_vias(
     all_copper_ids = [int(c["layer_id"]) for c in board_data["copper_layers"]]
 
     for cand_list in (lattice_cands, safe_cells_sorted):
-        for temp_c, vx, vy in cand_list:
+        for has_bot, temp_c, vx, vy in cand_list:
             if len(planned) >= max_vias:
                 break
             if any(math.hypot(vx - ox, vy - oy) < min_spacing for ox, oy in placed_xy):
@@ -325,6 +421,7 @@ def plan_thermal_vias(
                     "via_diameter_mm": round(via_diameter_mm, 4),
                     "via_type": "NORMAL",
                     "layers": all_copper_ids,
+                    "bottom_same_net_copper": bool(has_bot),
                     "local_temp_before_c": round(temp_c, 2),
                 }
             )
@@ -353,6 +450,7 @@ def plan_thermal_vias(
         )
     )
 
+    vias_on_bottom_copper = sum(1 for v in planned if v.get("bottom_same_net_copper"))
     return {
         "status": "planned",
         "substrate": substrate,
@@ -363,12 +461,14 @@ def plan_thermal_vias(
         "clearance_mm": clearance_mm,
         "planned_vias": planned,
         "planned_count": len(planned),
+        "vias_on_bottom_copper": vias_on_bottom_copper,
         "hotspot_copper_cells": hot_copper_cells,
         "blocked_by_obstacles_cells": blocked_cells,
         "foreign_net_conflicts": conflicts,
         "message": (
             f"在网络 {target_net} 热点区规划了 {len(planned)} 颗同网散热过孔"
-            f"（孔径 {hole_diameter_mm:.2f} mm / 外径 {via_diameter_mm:.2f} mm / 间距 {pitch_mm:.2f} mm），"
+            f"（其中 {vias_on_bottom_copper} 颗直连底层同网铜皮；"
+            f"孔径 {hole_diameter_mm:.2f} mm / 外径 {via_diameter_mm:.2f} mm / 间距 {pitch_mm:.2f} mm），"
             f"全层异网冲突数 = {conflicts}。"
         ),
     }
