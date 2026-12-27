@@ -193,7 +193,7 @@ def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
         # Send initialized notification
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-        # 2. List tools -> verify all 4 required deterministic tools and key parameter parity exist
+        # 2. List tools -> verify all 8 deterministic tools and key parameter parity exist
         send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         list_resp = recv()
         tools_by_name = {t["name"]: t for t in list_resp["result"]["tools"]}
@@ -204,6 +204,8 @@ def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
             "get_default_sim_config",
             "run_design_sweep",
             "run_transient_thermal",
+            "plan_trace_widening",
+            "writeback_trace_widening",
         }
         solve_props = tools_by_name["solve_electro_thermal_emi"]["inputSchema"]["properties"]
         assert {

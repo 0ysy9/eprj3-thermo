@@ -4,25 +4,30 @@ Subcommands:
   parse      Parse .eprj3/.epcb2/.epro2 into decoupled board_physics.json
   solve      Run 2.5D FVM electro-thermal + Biot-Savart + EMI split-plane solver
   optimize   Plan obstacle-avoiding same-net thermal via array (or safe-skip on MCPCB)
+  widen      Plan obstacle-avoiding DC bottleneck trace widening (+ optional Before/After & CLI ECO writeback)
   writeback  Idempotently write/replace planned vias into an isolated .eprj3 copy via lceda-pro CLI
-  run        End-to-end closed loop: parse -> solve -> optimize -> (optional writeback) -> re-solve -> HTML/MD report
+  run        End-to-end closed loop: parse -> solve -> optimize -> (optional --widen-tracks / writeback) -> report
+  sweep      Compare 4 classic engineering variants (FR-4 1oz/2oz/thermal vias vs Aluminum MCPCB)
+  transient  Run 2.5D implicit Backward-Euler transient thermal response (step or pulsed duty load)
   mcp        Start lightweight stdio MCP server
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
 from eprj3_thermo import __version__
 from eprj3_thermo.optimizer import (
     evaluate_before_after,
+    evaluate_trace_widening_before_after,
     generate_sweep_markdown,
     plan_thermal_vias,
+    plan_trace_widening,
     run_design_sweep,
 )
 from eprj3_thermo.parser import load_board_physics
@@ -34,12 +39,18 @@ from eprj3_thermo.report import (
     generate_transient_html_report,
 )
 from eprj3_thermo.solver import (
+    CoupledSimulationResult,
     infer_default_heat_sources,
     merge_sim_config,
     run_coupled_simulation,
     run_transient_thermal_simulation,
 )
-from eprj3_thermo.writeback import MANIFEST_FILENAME, writeback_thermal_vias
+from eprj3_thermo.writeback import (
+    MANIFEST_FILENAME,
+    TRACK_MANIFEST_FILENAME,
+    writeback_thermal_vias,
+    writeback_trace_widening,
+)
 
 
 def _load_sim_config(args: argparse.Namespace, board_data: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -142,6 +153,129 @@ def _cmd_writeback(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pick_primary_power_net(res: CoupledSimulationResult, net_hint: str | None = None) -> dict[str, Any] | None:
+    pns = res.summary.get("power_nets") or []
+    if net_hint:
+        for p in pns:
+            if p.get("net") == net_hint and not p.get("is_return_path"):
+                return p
+    for p in pns:
+        if not p.get("is_return_path"):
+            return p
+    return pns[0] if pns else None
+
+
+def _pack_stage_metrics(
+    res: CoupledSimulationResult,
+    *,
+    base_res: CoupledSimulationResult | None = None,
+    net_hint: str | None = None,
+    vias_added: int = 0,
+    tracks_widened: int = 0,
+) -> dict[str, Any]:
+    th = res.summary["thermal"]
+    pn = _pick_primary_power_net(res, net_hint)
+    t_top = float(th["T_top_max_c"])
+    t_bot = float(th["T_bot_max_c"])
+    ir_mv = float(pn["ir_drop_mv"]) if pn else None
+    j_pk = float(pn["j_peak_amm2"]) if pn else None
+    stage: dict[str, Any] = {
+        "T_top_max_c": round(t_top, 2),
+        "T_bot_max_c": round(t_bot, 2),
+        "primary_ir_drop_mv": round(ir_mv, 3) if ir_mv is not None else None,
+        "primary_j_peak_amm2": round(j_pk, 2) if j_pk is not None else None,
+        "peak_B_uT": res.summary["magnetic_near_field"]["peak_B_uT"],
+        "vias_added": int(vias_added),
+        "tracks_widened": int(tracks_widened),
+    }
+    if base_res is not None:
+        base_th = base_res.summary["thermal"]
+        base_pn = _pick_primary_power_net(base_res, net_hint)
+        stage["delta_T_top_c"] = round(t_top - float(base_th["T_top_max_c"]), 2)
+        stage["delta_T_bot_c"] = round(t_bot - float(base_th["T_bot_max_c"]), 2)
+        if ir_mv is not None and base_pn is not None:
+            stage["delta_ir_drop_mv"] = round(ir_mv - float(base_pn["ir_drop_mv"]), 3)
+        if j_pk is not None and base_pn is not None:
+            stage["delta_j_peak_amm2"] = round(j_pk - float(base_pn["j_peak_amm2"]), 2)
+    return stage
+
+
+def _cmd_widen(args: argparse.Namespace) -> int:
+    bp = load_board_physics(args.input)
+    cfg = _load_sim_config(args, board_data=bp)
+    before = run_coupled_simulation(bp, cfg)
+    wplan = plan_trace_widening(
+        bp,
+        before,
+        clearance_mm=args.clearance,
+        board_edge_margin_mm=args.board_edge_margin,
+        max_width_mm=args.max_width,
+    )
+
+    should_track_eco = bool(
+        args.writeback_dir
+        and args.allow_existing_copy
+        and (Path(args.writeback_dir) / TRACK_MANIFEST_FILENAME).exists()
+    )
+    wb_result: dict[str, Any] | None = None
+    if args.writeback_dir and (wplan["planned_count"] > 0 or should_track_eco):
+        wb_result = writeback_trace_widening(
+            source_project=args.input,
+            output_dir=args.writeback_dir,
+            planned_tracks=wplan["planned_tracks"],
+            cli_bin=args.cli or os.environ.get("LCEDA_CLI_BIN", "lceda-pro"),
+            allow_existing_copy=args.allow_existing_copy,
+        )
+
+    comparison: dict[str, Any] | None = None
+    if args.eval_before_after:
+        if wb_result is not None and wb_result.get("status") in ("written", "restored_empty"):
+            bp_after = load_board_physics(args.writeback_dir)
+            after = run_coupled_simulation(bp_after, cfg)
+            net_hint = wplan["planned_tracks"][0]["net"] if wplan["planned_tracks"] else None
+            pn_b = _pick_primary_power_net(before, net_hint)
+            pn_a = _pick_primary_power_net(after, net_hint)
+            ir_b = float(pn_b["ir_drop_mv"]) if pn_b else 0.0
+            ir_a = float(pn_a["ir_drop_mv"]) if pn_a else 0.0
+            j_b = float(pn_b["j_peak_amm2"]) if pn_b else 0.0
+            j_a = float(pn_a["j_peak_amm2"]) if pn_a else 0.0
+            t_top_b = float(before.summary["thermal"]["T_top_max_c"])
+            t_top_a = float(after.summary["thermal"]["T_top_max_c"])
+            t_bot_b = float(before.summary["thermal"]["T_bot_max_c"])
+            t_bot_a = float(after.summary["thermal"]["T_bot_max_c"])
+            comparison = {
+                "tracks_widened": int(wb_result.get("modified_count", 0)),
+                "ir_drop_before_mv": round(ir_b, 3),
+                "ir_drop_after_mv": round(ir_a, 3),
+                "delta_ir_drop_mv": round(ir_a - ir_b, 3),
+                "j_peak_before_amm2": round(j_b, 2),
+                "j_peak_after_amm2": round(j_a, 2),
+                "delta_j_peak_amm2": round(j_a - j_b, 2),
+                "T_top_before_c": round(t_top_b, 2),
+                "T_top_after_c": round(t_top_a, 2),
+                "delta_T_top_c": round(t_top_a - t_top_b, 2),
+                "T_bot_before_c": round(t_bot_b, 2),
+                "T_bot_after_c": round(t_bot_a, 2),
+                "delta_T_bot_c": round(t_bot_a - t_bot_b, 2),
+            }
+        else:
+            ev = evaluate_trace_widening_before_after(bp, cfg, wplan, before_result=before)
+            comparison = ev["comparison"]
+
+    payload = {
+        "source": bp["source_name"],
+        "plan": wplan,
+        "comparison": comparison,
+        "writeback": wb_result,
+    }
+    if args.output:
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(dumps_strict_json(payload), encoding="utf-8")
+    print(dumps_strict_json(payload))
+    return 0
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     bp = load_board_physics(args.input)
     cfg = _load_sim_config(args, board_data=bp)
@@ -165,6 +299,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         and (Path(args.writeback_dir) / MANIFEST_FILENAME).exists()
     )
     wb_result = None
+    bp_after_vias = bp
     if args.writeback_dir and (plan["planned_count"] > 0 or should_eco_clear):
         wb_result = writeback_thermal_vias(
             source_project=args.input,
@@ -174,41 +309,119 @@ def _cmd_run(args: argparse.Namespace) -> int:
             verify_reopen=not args.no_verify_reopen,
             allow_existing_copy=args.allow_existing_copy,
         )
-        bp_after = load_board_physics(args.writeback_dir)
-        after = run_coupled_simulation(bp_after, cfg)
-        comparison = {
-            "vias_added": wb_result["created_count"],
-            "T_top_before_c": before.summary["thermal"]["T_top_max_c"],
-            "T_top_after_c": after.summary["thermal"]["T_top_max_c"],
-            "delta_T_top_c": round(
-                after.summary["thermal"]["T_top_max_c"] - before.summary["thermal"]["T_top_max_c"], 2
-            ),
-            "T_bot_before_c": before.summary["thermal"]["T_bot_max_c"],
-            "T_bot_after_c": after.summary["thermal"]["T_bot_max_c"],
-            "delta_T_bot_c": round(
-                after.summary["thermal"]["T_bot_max_c"] - before.summary["thermal"]["T_bot_max_c"], 2
-            ),
-        }
+        bp_after_vias = load_board_physics(args.writeback_dir)
+        after_vias = run_coupled_simulation(bp_after_vias, cfg)
+        vias_added = int(wb_result["created_count"])
     else:
         ev = evaluate_before_after(bp, cfg, plan, before_result=before)
-        after = ev["after"]
-        comparison = ev["comparison"]
+        after_vias = ev["after"]
+        vias_added = int(ev["comparison"]["vias_added"])
+
+    after = after_vias
+    joint_eco: dict[str, Any] | None = None
+    if getattr(args, "widen_tracks", False):
+        if wb_result is not None:
+            bp_for_widen = bp_after_vias
+        else:
+            bp_for_widen = copy.deepcopy(bp)
+            if plan.get("planned_vias"):
+                bp_for_widen["vias"] = list(bp_for_widen.get("vias") or []) + list(plan["planned_vias"])
+        widening_plan = plan_trace_widening(
+            bp_for_widen,
+            after_vias,
+            clearance_mm=args.clearance,
+            board_edge_margin_mm=args.widen_board_edge_margin,
+            max_width_mm=args.widen_max_width,
+        )
+        wb_tracks_result: dict[str, Any] | None = None
+        tracks_widened = 0
+        if args.writeback_dir:
+            copy_already_managed = wb_result is not None or (
+                args.allow_existing_copy and (Path(args.writeback_dir) / TRACK_MANIFEST_FILENAME).exists()
+            )
+            should_track_eco = bool(
+                args.allow_existing_copy and (Path(args.writeback_dir) / TRACK_MANIFEST_FILENAME).exists()
+            )
+            if widening_plan["planned_count"] > 0 or should_track_eco:
+                wb_tracks_result = writeback_trace_widening(
+                    source_project=args.input,
+                    output_dir=args.writeback_dir,
+                    planned_tracks=widening_plan["planned_tracks"],
+                    cli_bin=args.cli or os.environ.get("LCEDA_CLI_BIN", "lceda-pro"),
+                    allow_existing_copy=bool(args.allow_existing_copy or copy_already_managed),
+                )
+                tracks_widened = int(wb_tracks_result.get("modified_count", 0))
+                bp_after_joint = load_board_physics(args.writeback_dir)
+                after = run_coupled_simulation(bp_after_joint, cfg)
+        elif widening_plan["planned_count"] > 0:
+            bp_joint = copy.deepcopy(bp)
+            width_map = {
+                str(pt["track_id"]): float(pt["target_width_mm"])
+                for pt in widening_plan["planned_tracks"]
+            }
+            for trk in bp_joint.get("tracks", []):
+                tid = str(trk.get("id", ""))
+                if tid in width_map:
+                    trk["width_mm"] = width_map[tid]
+            after = run_coupled_simulation(bp_joint, cfg, extra_vias=plan["planned_vias"])
+            tracks_widened = len(widening_plan["planned_tracks"])
+
+        net_hint = (
+            widening_plan["planned_tracks"][0]["net"]
+            if widening_plan.get("planned_tracks")
+            else None
+        )
+        joint_eco = {
+            "enabled": True,
+            "widening_plan": widening_plan,
+            "writeback_tracks": wb_tracks_result,
+            "stages": {
+                "before": _pack_stage_metrics(before, net_hint=net_hint, vias_added=0, tracks_widened=0),
+                "vias_only": _pack_stage_metrics(
+                    after_vias,
+                    base_res=before,
+                    net_hint=net_hint,
+                    vias_added=vias_added,
+                    tracks_widened=0,
+                ),
+                "vias_and_widening": _pack_stage_metrics(
+                    after,
+                    base_res=before,
+                    net_hint=net_hint,
+                    vias_added=vias_added,
+                    tracks_widened=tracks_widened,
+                ),
+            },
+        }
+
+    comparison = {
+        "vias_added": vias_added,
+        "T_top_before_c": before.summary["thermal"]["T_top_max_c"],
+        "T_top_after_c": after.summary["thermal"]["T_top_max_c"],
+        "delta_T_top_c": round(
+            after.summary["thermal"]["T_top_max_c"] - before.summary["thermal"]["T_top_max_c"], 2
+        ),
+        "T_bot_before_c": before.summary["thermal"]["T_bot_max_c"],
+        "T_bot_after_c": after.summary["thermal"]["T_bot_max_c"],
+        "delta_T_bot_c": round(
+            after.summary["thermal"]["T_bot_max_c"] - before.summary["thermal"]["T_bot_max_c"], 2
+        ),
+    }
+
+    summary_payload: dict[str, Any] = {
+        "before": before.summary,
+        "after": after.summary,
+        "plan": plan,
+        "comparison": comparison,
+        "writeback": wb_result,
+    }
+    if joint_eco is not None:
+        summary_payload["joint_eco"] = joint_eco
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "board_physics.json").write_text(dumps_strict_json(bp), encoding="utf-8")
-    (out_dir / "summary.json").write_text(
-        dumps_strict_json(
-            {
-                "before": before.summary,
-                "after": after.summary,
-                "plan": plan,
-                "comparison": comparison,
-                "writeback": wb_result,
-            }
-        ),
-        encoding="utf-8",
-    )
+    (out_dir / "summary.json").write_text(dumps_strict_json(summary_payload), encoding="utf-8")
     generate_html_report(
         bp,
         before,
@@ -216,25 +429,31 @@ def _cmd_run(args: argparse.Namespace) -> int:
         plan=plan,
         writeback_result=wb_result,
         output_path=out_dir / "thermal_emi_report.html",
+        joint_eco=joint_eco,
     )
     (out_dir / "report.md").write_text(
-        generate_markdown_report(before, after=after, plan=plan, writeback_result=wb_result),
+        generate_markdown_report(
+            before,
+            after=after,
+            plan=plan,
+            writeback_result=wb_result,
+            joint_eco=joint_eco,
+        ),
         encoding="utf-8",
     )
 
-    print(
-        dumps_strict_json(
-            {
-                "source": bp["source_name"],
-                "substrate": cfg["substrate"],
-                "comparison": comparison,
-                "plan_status": plan["status"],
-                "planned_vias": plan["planned_count"],
-                "writeback": wb_result,
-                "artifacts": ["board_physics.json", "summary.json", "thermal_emi_report.html", "report.md"],
-            }
-        )
-    )
+    stdout_payload: dict[str, Any] = {
+        "source": bp["source_name"],
+        "substrate": cfg["substrate"],
+        "comparison": comparison,
+        "plan_status": plan["status"],
+        "planned_vias": plan["planned_count"],
+        "writeback": wb_result,
+        "artifacts": ["board_physics.json", "summary.json", "thermal_emi_report.html", "report.md"],
+    }
+    if joint_eco is not None:
+        stdout_payload["joint_eco"] = joint_eco
+    print(dumps_strict_json(stdout_payload))
     return 0
 
 
@@ -380,6 +599,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("-o", "--output", default=None, help="Output plan JSON path")
     p_opt.set_defaults(func=_cmd_optimize)
 
+    p_widen = sub.add_parser(
+        "widen",
+        help="Plan obstacle-avoiding DC bottleneck trace widening (+ optional Before/After & CLI ECO writeback)",
+    )
+    p_widen.add_argument("input", help="Input .eprj3/.epcb2/.epro2 or board_physics.json")
+    _add_sim_flags(p_widen)
+    p_widen.add_argument("--clearance", type=float, default=0.25, help="Same-layer foreign-net clearance (mm)")
+    p_widen.add_argument(
+        "--board-edge-margin",
+        type=float,
+        default=0.5,
+        help="Minimum clearance to board outline and internal cutouts (mm)",
+    )
+    p_widen.add_argument("--max-width", type=float, default=6.0, help="Maximum allowed widened track width (mm)")
+    p_widen.add_argument(
+        "--eval-before-after",
+        action="store_true",
+        default=False,
+        help="Re-run coupled simulation to quantify Before vs After IR-Drop, J_peak, and temperature delta",
+    )
+    p_widen.add_argument("-o", "--output", default=None, help="Optional output JSON path for plan and comparison")
+    p_widen.add_argument("--writeback-dir", default=None, help="Optional isolated copy dir for CLI track writeback")
+    p_widen.add_argument("--cli", default=None, help="CLI binary (default: $LCEDA_CLI_BIN or lceda-pro)")
+    p_widen.add_argument(
+        "--allow-existing-copy",
+        action="store_true",
+        default=False,
+        help="Allow ECO round-2+ update/rollback in an existing managed copy directory",
+    )
+    p_widen.set_defaults(func=_cmd_widen)
+
     p_wb = sub.add_parser("writeback", help="Write/replace planned vias into an isolated .eprj3 copy via CLI")
     p_wb.add_argument("source", help="Source .eprj3 project path")
     p_wb.add_argument("--plan", required=True, help="Plan JSON file produced by `optimize`")
@@ -393,6 +643,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("input", help="Input .eprj3/.epcb2/.epro2 or board_physics.json")
     _add_sim_flags(p_run)
     _add_opt_flags(p_run)
+    p_run.add_argument(
+        "--widen-tracks",
+        action="store_true",
+        default=False,
+        help="Enable joint ECO closed loop: plan obstacle-avoiding trace widening after thermal vias",
+    )
+    p_run.add_argument(
+        "--widen-board-edge-margin",
+        type=float,
+        default=0.5,
+        help="Board/cutout edge margin (mm) used by --widen-tracks (default: 0.5)",
+    )
+    p_run.add_argument(
+        "--widen-max-width",
+        type=float,
+        default=6.0,
+        help="Maximum track width (mm) used by --widen-tracks (default: 6.0)",
+    )
     p_run.add_argument("-o", "--out-dir", default="out", help="Output directory for HTML/MD/JSON artifacts")
     p_run.add_argument("--writeback-dir", default=None, help="Optional isolated copy dir for CLI via writeback")
     p_run.add_argument("--cli", default=None, help="CLI binary (default: $LCEDA_CLI_BIN or lceda-pro)")

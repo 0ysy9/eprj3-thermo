@@ -125,6 +125,7 @@ def generate_markdown_report(
     after: CoupledSimulationResult | None = None,
     plan: dict[str, Any] | None = None,
     writeback_result: dict[str, Any] | None = None,
+    joint_eco: dict[str, Any] | None = None,
 ) -> str:
     """Generate a concise Simplified Chinese Markdown engineering summary report."""
     s = before.summary
@@ -277,6 +278,45 @@ def generate_markdown_report(
             f"残留活动会话 `{writeback_result.get('residual_active_sessions', 0)}`）"
         )
 
+    if joint_eco:
+        st = joint_eco.get("stages") or {}
+        st_b = st.get("before") or {}
+        st_v = st.get("vias_only") or {}
+        st_j = st.get("vias_and_widening") or {}
+        wplan = joint_eco.get("widening_plan") or {}
+        wb_trk = joint_eco.get("writeback_tracks")
+        lines.extend(
+            [
+                "",
+                "## 6. 联合 ECO 闭环对比（散热过孔 + 瓶颈走线加宽）",
+                "",
+                f"- 走线加宽规划状态：`{wplan.get('status', 'unknown')}` — {wplan.get('message', '')}",
+                "",
+                "| 优化阶段 | 顶层峰值温度 | 较基线 ΔT | 主网 DC 压降 | 主网峰值 J | 新增过孔 / 加宽走线 |",
+                "| :--- | ---: | ---: | ---: | ---: | :--- |",
+            ]
+        )
+        for label, rec in (
+            ("优化前基线 (Before)", st_b),
+            ("仅散热过孔 (Vias Only)", st_v),
+            ("过孔 + 走线加宽 (Vias + Widening)", st_j),
+        ):
+            if not rec:
+                continue
+            t_txt = f"`{rec['T_top_max_c']:.2f} °C`" if rec.get("T_top_max_c") is not None else "—"
+            dt_val = rec.get("delta_T_top_c")
+            dt_txt = "`0.00 °C`" if dt_val is None else f"**`{dt_val:+.2f} °C`**"
+            ir_txt = f"`{rec['primary_ir_drop_mv']:.3f} mV`" if rec.get("primary_ir_drop_mv") is not None else "—"
+            j_txt = f"`{rec['primary_j_peak_amm2']:.2f} A/mm²`" if rec.get("primary_j_peak_amm2") is not None else "—"
+            cnt_txt = f"`+{rec.get('vias_added', 0)} 孔 / +{rec.get('tracks_widened', 0)} 线`"
+            lines.append(f"| {label} | {t_txt} | {dt_txt} | {ir_txt} | {j_txt} | {cnt_txt} |")
+        if wb_trk is not None:
+            lines.append(
+                f"- 走线加宽 CLI 回写：`{wb_trk.get('status')}`（ECO 第 `{wb_trk.get('eco_round', 0)}` 轮，"
+                f"加宽 `{wb_trk.get('modified_count', 0)}` 条 / 还原 `{wb_trk.get('restored_count', 0)}` 条，"
+                f"磁盘校验 `{wb_trk.get('disk_verified_count', 0)}`，残留活动会话 `{wb_trk.get('residual_active_sessions', 0)}`）"
+            )
+
     lines.append("")
     return "\n".join(lines)
 
@@ -288,6 +328,7 @@ def generate_html_report(
     plan: dict[str, Any] | None = None,
     writeback_result: dict[str, Any] | None = None,
     output_path: Path | str | None = None,
+    joint_eco: dict[str, Any] | None = None,
 ) -> str:
     """Render a zero-CDN, self-contained Simplified Chinese interactive HTML5 Canvas report."""
     has_after = after is not None and after is not before
@@ -336,6 +377,7 @@ def generate_html_report(
         "quiver": _build_quiver_samples(before, layer_idx=ir_layer_idx),
         "plan": plan or {},
         "writeback": writeback_result or {},
+        "joint_eco": joint_eco or {},
     }
 
     payload_clean = _sanitize_json_numbers(payload)
@@ -716,6 +758,23 @@ if (nl && nl.enabled) {{
 }}
 if (DATA.writeback && DATA.writeback.status) {{
   planHtml += `<div class="notice">CLI 回写状态：<b>${{escHtml(DATA.writeback.status)}}</b>（ECO 第 ${{escHtml(DATA.writeback.eco_round || 1)}} 轮，删除 ${{escHtml(DATA.writeback.deleted_count || 0)}} / 新建 ${{escHtml(DATA.writeback.created_count || 0)}}，重开核验=${{escHtml(DATA.writeback.verified_reopen)}}，残留会话=${{escHtml(DATA.writeback.residual_active_sessions)}}）</div>`;
+}}
+if (DATA.joint_eco && DATA.joint_eco.stages) {{
+  const st = DATA.joint_eco.stages;
+  const rows = [
+    ["优化前基线", st.before],
+    ["仅散热过孔", st.vias_only],
+    ["过孔 + 走线加宽", st.vias_and_widening]
+  ].filter(([, r]) => !!r);
+  planHtml += `<div class="notice"><b>联合 ECO 闭环对比（过孔 + 走线加宽）</b>` +
+    (DATA.joint_eco.widening_plan && DATA.joint_eco.widening_plan.message ? `<div>${{escHtml(DATA.joint_eco.widening_plan.message)}}</div>` : "") +
+    `<table style="margin-top:6px;"><tr><th>阶段</th><th>顶层峰值 T</th><th>主网压降</th><th>峰值 J</th></tr>` +
+    rows.map(([lbl, r]) => `<tr><td>${{escHtml(lbl)}}</td><td>${{r.T_top_max_c != null ? escHtml(r.T_top_max_c.toFixed(2)) + " °C" : "—"}}</td><td>${{r.primary_ir_drop_mv != null ? escHtml(r.primary_ir_drop_mv.toFixed(2)) + " mV" : "—"}}</td><td>${{r.primary_j_peak_amm2 != null ? escHtml(r.primary_j_peak_amm2.toFixed(1)) + " A/mm²" : "—"}}</td></tr>`).join("") +
+    `</table>` +
+    (DATA.joint_eco.writeback_tracks && DATA.joint_eco.writeback_tracks.status
+      ? `<div style="margin-top:6px;font-size:12px;">走线回写：<b>${{escHtml(DATA.joint_eco.writeback_tracks.status)}}</b>（ECO 第 ${{escHtml(DATA.joint_eco.writeback_tracks.eco_round || 1)}} 轮，加宽 ${{escHtml(DATA.joint_eco.writeback_tracks.modified_count || 0)}} / 还原 ${{escHtml(DATA.joint_eco.writeback_tracks.restored_count || 0)}}）</div>`
+      : "") +
+    `</div>`;
 }}
 document.getElementById("plan-box").innerHTML = planHtml;
 

@@ -1,25 +1,28 @@
 """Lightweight stdio MCP Server for eprj3-thermo (compatible with mcp 1.x and 2.x).
 
-Exposes 6 deterministic tools:
+Exposes 8 deterministic tools:
   1. parse_board_physics
   2. solve_electro_thermal_emi
   3. plan_and_writeback_vias
   4. get_default_sim_config
   5. run_design_sweep
   6. run_transient_thermal
+  7. plan_trace_widening
+  8. writeback_trace_widening
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 from eprj3_thermo.optimizer import (
     evaluate_before_after,
+    evaluate_trace_widening_before_after,
     generate_sweep_markdown,
     plan_thermal_vias,
 )
+from eprj3_thermo.optimizer import plan_trace_widening as _plan_trace_widening
 from eprj3_thermo.optimizer import run_design_sweep as _run_design_sweep
 from eprj3_thermo.parser import load_board_physics
 from eprj3_thermo.report import (
@@ -35,7 +38,11 @@ from eprj3_thermo.solver import (
     run_coupled_simulation,
     run_transient_thermal_simulation,
 )
-from eprj3_thermo.writeback import MANIFEST_FILENAME, writeback_thermal_vias
+from eprj3_thermo.writeback import (
+    MANIFEST_FILENAME,
+    writeback_thermal_vias,
+)
+from eprj3_thermo.writeback import writeback_trace_widening as _writeback_trace_widening
 
 try:
     from mcp.server.mcpserver import MCPServer as _MCPServerClass  # mcp >= 2.0
@@ -381,6 +388,97 @@ def create_mcp_server() -> Any:
             generate_transient_html_report(tr_res, output_path=out / "transient_report.html")
             artifacts = ["transient_summary.json", "transient_report.html"]
         return {**tr_res, "artifacts": artifacts}
+
+    @mcp.tool()
+    def plan_trace_widening(
+        input_path: str,
+        sim_config: dict[str, Any] | None = None,
+        clearance_mm: float = 0.25,
+        board_edge_margin_mm: float = 0.5,
+        max_width_mm: float = 6.0,
+        evaluate_before_after: bool = True,
+        temp_dependent_cu: bool = False,
+        cu_alpha_per_k: float = 0.00393,
+        nonlinear_convection: bool = False,
+        emissivity: float = 0.85,
+        auto_heat: bool = False,
+        output_json: str | None = None,
+    ) -> dict[str, Any]:
+        """Plan obstacle-avoiding widening for DC bottleneck LINE tracks and optionally evaluate Before/After deltas.
+
+        Args:
+            input_path: Path to an EasyEDA Pro project (.eprj3/.epcb2/.epro2) or board_physics.json.
+            sim_config: Optional simulation configuration dict (merged onto default parameters).
+            clearance_mm: Minimum same-layer clearance to foreign copper, vias, pads, pours, keepouts, and holes (mm).
+            board_edge_margin_mm: Minimum clearance to board outline and internal cutouts (mm).
+            max_width_mm: Upper cap on target track width (mm, default 6.0).
+            evaluate_before_after: If True, re-run coupled simulation to quantify IR-Drop, J_peak, and T_top deltas.
+            temp_dependent_cu: Enable optional bidirectional electro-thermal sigma(T) iterations.
+            cu_alpha_per_k: Copper temperature coefficient of resistance at 20 C (1/K, default 0.00393).
+            nonlinear_convection: Enable temperature-dependent natural convection + Stefan-Boltzmann radiation.
+            emissivity: Surface hemispherical emissivity in [0, 1] when nonlinear_convection is enabled (default 0.85).
+            auto_heat: Heuristically infer 1-2 default heat sources when sim_config has no heat_sources.
+            output_json: Optional output path to save strict RFC 8259 JSON planning/comparison results.
+        """
+        bp = load_board_physics(input_path)
+        eff_cfg = _apply_coupling_overrides(
+            sim_config,
+            temp_dependent_cu=temp_dependent_cu,
+            cu_alpha_per_k=cu_alpha_per_k,
+            nonlinear_convection=nonlinear_convection,
+            emissivity=emissivity,
+            auto_heat=auto_heat,
+            board_data=bp,
+        )
+        before = run_coupled_simulation(bp, eff_cfg)
+        wplan = _plan_trace_widening(
+            bp,
+            before,
+            clearance_mm=clearance_mm,
+            board_edge_margin_mm=board_edge_margin_mm,
+            max_width_mm=max_width_mm,
+        )
+        comparison = (
+            evaluate_trace_widening_before_after(bp, eff_cfg or {}, wplan, before_result=before)["comparison"]
+            if evaluate_before_after
+            else None
+        )
+        payload = {
+            "source_name": bp.get("source_name"),
+            "plan": wplan,
+            "comparison": comparison,
+            "saved_json": bool(output_json),
+        }
+        if output_json:
+            out = Path(output_json)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(dumps_strict_json(payload), encoding="utf-8")
+        return payload
+
+    @mcp.tool()
+    def writeback_trace_widening(
+        source_project: str,
+        output_copy_dir: str,
+        planned_tracks: list[dict[str, Any]],
+        cli_bin: str | None = None,
+        allow_existing_copy: bool = False,
+    ) -> dict[str, Any]:
+        """Idempotently write planned track widenings (with ECO round-2+ rollback) to an isolated .eprj3 copy.
+
+        Args:
+            source_project: Path to source .eprj3 file or project directory (never mutated in-place).
+            output_copy_dir: Isolated output copy directory (or existing managed copy when allow_existing_copy=True).
+            planned_tracks: List of planned track dicts from plan_trace_widening (empty list restores prior ECO tracks).
+            cli_bin: Optional path to lceda-pro CLI binary.
+            allow_existing_copy: Allow ECO update/rollback inside an existing managed copy directory.
+        """
+        return _writeback_trace_widening(
+            source_project=source_project,
+            output_dir=output_copy_dir,
+            planned_tracks=planned_tracks,
+            cli_bin=cli_bin,
+            allow_existing_copy=allow_existing_copy,
+        )
 
     return mcp
 
