@@ -29,6 +29,7 @@ from eprj3_thermo.parser import load_board_physics
 from eprj3_thermo.report import (
     generate_html_report,
     generate_markdown_report,
+    generate_sweep_html_report,
     generate_transient_html_report,
 )
 from eprj3_thermo.solver import (
@@ -268,7 +269,8 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
             json.dumps(sweep_res, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         (out / "sweep_report.md").write_text(md, encoding="utf-8")
-        artifacts = ["sweep_summary.json", "sweep_report.md"]
+        generate_sweep_html_report(sweep_res, output_path=out / "sweep_report.html")
+        artifacts = ["sweep_summary.json", "sweep_report.md", "sweep_report.html"]
     payload = {**sweep_res, "artifacts": artifacts}
     print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
@@ -416,7 +418,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sweep.add_argument("input", help="Input .eprj3/.epcb2/.epro2 or board_physics.json")
     _add_sim_flags(p_sweep)
     _add_opt_flags(p_sweep)
-    p_sweep.add_argument("-o", "--out-dir", default=None, help="Output directory for sweep_summary.json & sweep_report.md")
+    p_sweep.add_argument(
+        "-o", "--out-dir", default=None, help="Output directory for sweep_summary.json, sweep_report.md & sweep_report.html"
+    )
     p_sweep.set_defaults(func=_cmd_sweep)
 
     p_tr = sub.add_parser(

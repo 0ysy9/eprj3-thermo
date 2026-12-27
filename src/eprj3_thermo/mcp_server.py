@@ -25,6 +25,7 @@ from eprj3_thermo.parser import load_board_physics
 from eprj3_thermo.report import (
     generate_html_report,
     generate_markdown_report,
+    generate_sweep_html_report,
     generate_transient_html_report,
 )
 from eprj3_thermo.solver import get_default_sim_config as _default_sim_config
@@ -311,7 +312,7 @@ def create_mcp_server() -> Any:
             clearance_mm: Minimum clearance to all-layer foreign copper, drills, and keepouts (mm).
             max_vias: Maximum number of planned thermal vias.
             auto_heat: Heuristically infer 1-2 default heat sources when sim_config has no heat_sources.
-            output_dir: Optional output directory to save sweep_summary.json and sweep_report.md.
+            output_dir: Optional output directory to save sweep_summary.json, sweep_report.md, and sweep_report.html.
         """
         bp = load_board_physics(input_path)
         eff_cfg = _apply_coupling_overrides(sim_config, auto_heat=auto_heat, board_data=bp)
@@ -335,7 +336,8 @@ def create_mcp_server() -> Any:
                 json.dumps(sweep_res, indent=2, ensure_ascii=False), encoding="utf-8"
             )
             (out / "sweep_report.md").write_text(generate_sweep_markdown(sweep_res), encoding="utf-8")
-            artifacts = ["sweep_summary.json", "sweep_report.md"]
+            generate_sweep_html_report(sweep_res, output_path=out / "sweep_report.html")
+            artifacts = ["sweep_summary.json", "sweep_report.md", "sweep_report.html"]
         return {**sweep_res, "artifacts": artifacts}
 
     @mcp.tool()

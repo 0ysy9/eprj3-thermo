@@ -1443,3 +1443,265 @@ drawChart(null);
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(html, encoding="utf-8")
     return html
+
+
+def generate_sweep_html_report(
+    sweep_result: dict[str, Any],
+    output_path: Path | str | None = None,
+) -> str:
+    """Render a zero-CDN, self-contained Simplified Chinese HTML 4-variant engineering sweep report."""
+    payload_clean = _sanitize_json_numbers(sweep_result)
+    payload_json = (
+        json.dumps(payload_clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>eprj3-thermo · 四方案工艺选型对比报告</title>
+<style>
+  :root {{
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --bad: #ef4444;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    line-height: 1.5;
+  }}
+  header {{
+    padding: 16px 24px;
+    background: linear-gradient(90deg, #0b1220, #16233b);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }}
+  header h1 {{ margin: 0; font-size: 18px; font-weight: 700; }}
+  .wrap {{ max-width: 1180px; margin: 0 auto; padding: 18px 20px 36px; }}
+  .disclaimer {{
+    background: #172554;
+    border-left: 4px solid var(--accent);
+    padding: 10px 14px;
+    border-radius: 6px;
+    font-size: 13px;
+    color: #dbeafe;
+    margin-bottom: 14px;
+  }}
+  .rec-banner {{
+    background: #052e16;
+    border: 1px solid #166534;
+    border-left: 4px solid var(--ok);
+    padding: 12px 16px;
+    border-radius: 8px;
+    font-size: 14px;
+    color: #dcfce7;
+    margin-bottom: 16px;
+  }}
+  .cards {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }}
+  .vcard {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+  }}
+  .vcard.best-overall {{ border-color: var(--ok); box-shadow: 0 0 0 1px rgba(34,197,94,0.35); }}
+  .vcard.best-fr4 {{ border-color: var(--accent); }}
+  .tag {{
+    display: inline-block;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-bottom: 6px;
+    font-weight: 600;
+  }}
+  .tag.ok {{ background: #166534; color: #dcfce7; }}
+  .tag.fr4 {{ background: #0369a1; color: #e0f2fe; }}
+  .tag.base {{ background: #334155; color: #e2e8f0; }}
+  .vcard .title {{ font-size: 14px; font-weight: 700; margin-bottom: 4px; }}
+  .vcard .temp {{ font-size: 24px; font-weight: 700; }}
+  .vcard .delta {{ font-size: 13px; color: var(--ok); font-weight: 600; margin-top: 2px; }}
+  .vcard .meta {{ font-size: 12px; color: var(--muted); margin-top: 6px; }}
+  .grid-charts {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+    margin-bottom: 16px;
+  }}
+  @media (max-width: 900px) {{ .grid-charts {{ grid-template-columns: 1fr; }} }}
+  .card {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+  }}
+  .card h2 {{ margin: 0 0 12px; font-size: 15px; color: #f8fafc; }}
+  svg {{ width: 100%; height: auto; display: block; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }}
+  th {{ color: var(--muted); font-weight: 600; background: rgba(15,23,42,0.45); }}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="sw-title">eprj3-thermo · 四方案工艺选型对比报告</h1>
+  <div id="sw-meta" style="font-size:13px;color:#94a3b8;"></div>
+</header>
+<div class="wrap">
+  <div class="disclaimer" id="sw-disclaimer"></div>
+  <div class="rec-banner" id="sw-rec"></div>
+  <div class="cards" id="sw-cards"></div>
+  <div class="grid-charts">
+    <div class="card">
+      <h2>顶层峰值温度对比 (°C)</h2>
+      <div id="svg-temp-box"></div>
+    </div>
+    <div class="card">
+      <h2>主网 DC 压降对比 (mV)</h2>
+      <div id="svg-ir-box"></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>工程参数与工艺选型明细表</h2>
+    <div id="sw-table-box"></div>
+  </div>
+</div>
+
+<script>
+const SWEEP = {payload_json};
+
+function escHtml(v) {{
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}}
+
+const bc = SWEEP.boundary_conditions || {{}};
+document.getElementById("sw-title").textContent =
+  `eprj3-thermo · ${{SWEEP.source_name || "PCB"}} 四方案工艺选型对比`;
+document.getElementById("sw-meta").textContent =
+  `热/电网格 ${{SWEEP.grid_mm}} mm · 磁观测 ${{SWEEP.b_field_grid_mm}} mm (z=${{bc.z_obs_mm ?? 2.0}} mm) · Tamb=${{bc.t_amb_c ?? 25.0}} °C`;
+document.getElementById("sw-disclaimer").textContent =
+  "物理建模口径声明：" + (bc.scope_disclaimer || "2.5D 近似物理场求解器，适用于工艺对比与瓶颈定位。");
+document.getElementById("sw-rec").innerHTML =
+  `<b>综合选型建议：</b>${{escHtml(SWEEP.recommendation || "")}}`;
+
+const variants = SWEEP.variants || [];
+document.getElementById("sw-cards").innerHTML = variants.map(v => {{
+  const isBestAll = v.key === SWEEP.best_overall;
+  const isBestFr4 = v.key === SWEEP.best_fr4 && !isBestAll;
+  const cls = isBestAll ? "best-overall" : (isBestFr4 ? "best-fr4" : "");
+  const badge = isBestAll
+    ? `<span class="tag ok">极低温最优</span>`
+    : (isBestFr4 ? `<span class="tag fr4">FR-4 性价比最优</span>` : `<span class="tag base">${{escHtml(v.substrate)}}</span>`);
+  const dtTxt = v.key === "fr4_1oz_baseline"
+    ? "基线参考 (0.00 °C)"
+    : `较基线 ${{v.delta_T_vs_baseline_c >= 0 ? "+" : ""}}${{Number(v.delta_T_vs_baseline_c).toFixed(2)}} °C`;
+  const irTxt = v.primary_ir_drop_mv !== null && v.primary_ir_drop_mv !== undefined
+    ? `${{Number(v.primary_ir_drop_mv).toFixed(2)}} mV` : "—";
+  return `<div class="vcard ${{cls}}">
+    ${{badge}}
+    <div class="title">${{escHtml(v.label)}}</div>
+    <div class="temp">${{Number(v.T_top_max_c).toFixed(2)}} °C</div>
+    <div class="delta">${{escHtml(dtTxt)}}</div>
+    <div class="meta">底层 ${{Number(v.T_bot_max_c).toFixed(2)}} °C · 压降 ${{escHtml(irTxt)}} · 新增过孔 ${{escHtml(v.vias_added)}}</div>
+  </div>`;
+}}).join("");
+
+function renderHBarSvg(containerId, items, unit, palette) {{
+  const el = document.getElementById(containerId);
+  const valid = items.filter(it => it.val !== null && it.val !== undefined && Number.isFinite(Number(it.val)));
+  if (!valid.length) {{
+    el.innerHTML = `<p style="color:#94a3b8;font-size:13px;margin:8px 0;">未配置电源网络，无 DC 压降对比数据。</p>`;
+    return;
+  }}
+  const maxVal = Math.max(1e-6, ...valid.map(it => Number(it.val)));
+  const W = 520, rowH = 52, padL = 162, padR = 96, padT = 10;
+  const H = padT + items.length * rowH + 12;
+  const barMaxW = W - padL - padR;
+  let rowsSvg = "";
+  items.forEach((it, idx) => {{
+    const y = padT + idx * rowH;
+    const val = Number(it.val || 0);
+    const bw = Math.max(4, (val / maxVal) * barMaxW);
+    const col = palette[idx % palette.length];
+    rowsSvg += `
+      <text x="${{padL - 10}}" y="${{y + 24}}" text-anchor="end" fill="#e2e8f0" font-size="12.5">${{escHtml(it.label)}}</text>
+      <rect x="${{padL}}" y="${{y + 10}}" width="${{barMaxW}}" height="22" rx="4" fill="#0f172a" />
+      <rect x="${{padL}}" y="${{y + 10}}" width="${{bw.toFixed(1)}}" height="22" rx="4" fill="${{col}}" />
+      <text x="${{(padL + bw + 8).toFixed(1)}}" y="${{y + 25}}" fill="#f8fafc" font-size="12" font-weight="600">${{val.toFixed(2)}} ${{escHtml(unit)}}${{it.extra ? " " + escHtml(it.extra) : ""}}</text>
+    `;
+  }});
+  el.innerHTML = `<svg viewBox="0 0 ${{W}} ${{H}}">${{rowsSvg}}</svg>`;
+}}
+
+renderHBarSvg(
+  "svg-temp-box",
+  variants.map(v => ({{
+    label: v.label,
+    val: v.T_top_max_c,
+    extra: v.key === "fr4_1oz_baseline" ? "" : `(${{v.delta_T_vs_baseline_c >= 0 ? "+" : ""}}${{Number(v.delta_T_vs_baseline_c).toFixed(1)}})`
+  }})),
+  "°C",
+  ["#ef4444", "#f59e0b", "#38bdf8", "#22c55e"]
+);
+
+renderHBarSvg(
+  "svg-ir-box",
+  variants.map(v => ({{ label: v.label, val: v.primary_ir_drop_mv, extra: "" }})),
+  "mV",
+  ["#f97316", "#22c55e", "#38bdf8", "#a855f7"]
+);
+
+document.getElementById("sw-table-box").innerHTML = `<table>
+  <tr><th>工艺方案</th><th>顶层峰值</th><th>底层峰值</th><th>较基线 ΔT</th><th>主网压降</th><th>近场 |B|</th><th>新增过孔</th><th>工艺与选型建议</th></tr>` +
+  variants.map(v => {{
+    const irTxt = (v.primary_ir_drop_mv !== null && v.primary_ir_drop_mv !== undefined) ? `${{Number(v.primary_ir_drop_mv).toFixed(2)}} mV` : "—";
+    const dtTxt = v.key === "fr4_1oz_baseline" ? "0.00 °C" : `${{v.delta_T_vs_baseline_c >= 0 ? "+" : ""}}${{Number(v.delta_T_vs_baseline_c).toFixed(2)}} °C`;
+    return `<tr>
+      <td><b>${{escHtml(v.label)}}</b></td>
+      <td>${{Number(v.T_top_max_c).toFixed(2)}} °C</td>
+      <td>${{Number(v.T_bot_max_c).toFixed(2)}} °C</td>
+      <td>${{escHtml(dtTxt)}}</td>
+      <td>${{escHtml(irTxt)}}</td>
+      <td>${{Number(v.peak_B_uT).toFixed(2)}} μT</td>
+      <td>${{escHtml(v.vias_added)}}</td>
+      <td>${{escHtml(v.engineering_note)}}</td>
+    </tr>`;
+  }}).join("") + `</table>`;
+</script>
+</body>
+</html>
+"""
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(html, encoding="utf-8")
+    return html
