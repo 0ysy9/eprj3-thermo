@@ -20,9 +20,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from eprj3_thermo.parser import MM_TO_MIL, parse_board_physics
+from eprj3_thermo.parser import MIL_TO_MM, MM_TO_MIL, parse_board_physics
 
 MANIFEST_FILENAME = ".eprj3-thermo-vias.json"
+TRACK_MANIFEST_FILENAME = ".eprj3-thermo-tracks.json"
+_ALL_MANAGED_MANIFESTS = (MANIFEST_FILENAME, TRACK_MANIFEST_FILENAME)
 
 
 def _run_cli(cli_bin: str, args: list[str], timeout: int = 120) -> dict[str, Any]:
@@ -83,6 +85,129 @@ def _count_live_vias_on_disk(epcb2_path: Path) -> list[dict[str, Any]]:
         if prev is None or tk >= prev[0]:
             records[rid] = (tk, None if inner_s in ("", '""') else json.loads(inner_s))
     return [{"id": k, **v} for k, (_, v) in records.items() if v is not None]
+
+
+def _read_live_lines_on_disk(epcb2_path: Path) -> dict[str, dict[str, Any]]:
+    """Read live LINE records directly from .epcb2 on disk using V3 eventual consistency."""
+    records: dict[str, tuple[int, dict[str, Any] | None]] = {}
+    in_pcb = False
+    for line in epcb2_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "||" not in line:
+            continue
+        outer_s, inner_s = line.split("||", 1)
+        inner_s = inner_s.rstrip("|")
+        try:
+            outer = json.loads(outer_s)
+        except json.JSONDecodeError:
+            continue
+        rtype = outer.get("type")
+        if rtype == "DOCHEAD":
+            head = json.loads(inner_s) if inner_s and inner_s != '""' else {}
+            in_pcb = head.get("docType") == "PCB"
+            continue
+        if not in_pcb or rtype != "LINE":
+            continue
+        rid = str(outer.get("id"))
+        tk = int(outer.get("ticket", 0) or 0)
+        prev = records.get(rid)
+        if prev is None or tk >= prev[0]:
+            records[rid] = (tk, None if inner_s in ("", '""') else json.loads(inner_s))
+    return {k: v for k, (_, v) in records.items() if v is not None}
+
+
+def _prepare_isolated_copy_dir(
+    source_project: Path | str,
+    output_dir: Path | str,
+    manifest_filename: str,
+    allow_existing_copy: bool,
+) -> tuple[Path, Path]:
+    """Validate and prepare an isolated project copy directory with strict anti-clobber guards."""
+    src_path = Path(source_project).resolve()
+    src_dir = src_path.parent if src_path.is_file() else src_path
+    out_dir = Path(output_dir).resolve()
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ValueError(f"output_dir exists and is not a directory: {out_dir.name}")
+    manifest_path = out_dir / manifest_filename
+    has_any_managed_manifest = any((out_dir / m).exists() for m in _ALL_MANAGED_MANIFESTS)
+
+    if out_dir == src_dir:
+        if not (allow_existing_copy and has_any_managed_manifest):
+            raise ValueError(
+                "Refusing to mutate source project directory in-place. "
+                "Provide a distinct output_dir (or pass allow_existing_copy=True on a managed copy "
+                f"containing {manifest_filename})."
+            )
+    else:
+        if src_dir.is_relative_to(out_dir) or out_dir.is_relative_to(src_dir):
+            raise ValueError(
+                "Refusing overlapping source/output directories (parent or child path containment detected)."
+            )
+        if not out_dir.exists():
+            shutil.copytree(src_dir, out_dir)
+        elif not allow_existing_copy:
+            if any(out_dir.iterdir()):
+                if not has_any_managed_manifest:
+                    raise ValueError(
+                        f"Refusing to overwrite non-empty directory without {manifest_filename} manifest. "
+                        "Provide a new or empty output_dir."
+                    )
+                shutil.rmtree(out_dir)
+                shutil.copytree(src_dir, out_dir)
+            else:
+                out_dir.rmdir()
+                shutil.copytree(src_dir, out_dir)
+    return out_dir, manifest_path
+
+
+_WIDEN_TRACKS_JS = r"""
+let proj = null;
+for (let i = 0; i < 30; i++) {
+  const rs = await eda.dmt_Project.getReadyState();
+  if (rs === 'ready') {
+    proj = await eda.dmt_Project.getCurrentProjectInfo();
+    if (proj?.uuid) break;
+  }
+  await new Promise((r) => setTimeout(r, 500));
+}
+if (!proj?.uuid) throw new Error('Project did not reach ready state within 15s');
+await eda.dmt_Project.waitForReady(proj.uuid, 20000);
+
+const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+if (!pcbs || pcbs.length === 0) throw new Error('No PCB found in project');
+const tabId = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
+if (!tabId) throw new Error('Failed to open PCB document');
+await eda.dmt_EditorControl.activateDocument(tabId);
+const ready = await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+if (!ready) throw new Error('PCB document not ready within 30s');
+
+const targets = __CLI__.args.tracks || [];
+const modified = [];
+for (const item of targets) {
+  const line = await eda.pcb_PrimitiveLine.get(item.id);
+  if (!line) {
+    throw new Error(`PCB LINE primitive '${item.id}' (net '${item.net || ''}') not found`);
+  }
+  const beforeMil = line.getState_LineWidth();
+  await eda.pcb_PrimitiveLine.modify(item.id, { lineWidth: item.targetWidthMil });
+  const refreshed = await eda.pcb_PrimitiveLine.get(item.id);
+  const afterMil = refreshed ? refreshed.getState_LineWidth() : null;
+  if (afterMil === null || Math.abs(afterMil - item.targetWidthMil) > 0.2) {
+    throw new Error(
+      `Failed to verify modified width for LINE '${item.id}': expected ${item.targetWidthMil} mil, got ${afterMil}`
+    );
+  }
+  modified.push({
+    id: item.id,
+    net: refreshed.getState_Net(),
+    beforeWidthMil: beforeMil,
+    targetWidthMil: item.targetWidthMil,
+    afterWidthMil: afterMil,
+  });
+}
+
+const saved = await eda.pcb_Document.save();
+return { modified, saved };
+"""
 
 
 _WRITE_JS = r"""
@@ -214,40 +339,12 @@ def writeback_thermal_vias(
 ) -> dict[str, Any]:
     """Write or ECO-replace planned thermal vias into an isolated .eprj3 copy via lceda-pro CLI."""
     cli_bin = cli_bin or os.environ.get("LCEDA_CLI_BIN", "lceda-pro")
-    src_path = Path(source_project).resolve()
-    src_dir = src_path.parent if src_path.is_file() else src_path
-    out_dir = Path(output_dir).resolve()
-    if out_dir.exists() and not out_dir.is_dir():
-        raise ValueError(f"output_dir exists and is not a directory: {out_dir.name}")
-    manifest_path = out_dir / MANIFEST_FILENAME
-
-    if out_dir == src_dir:
-        if not (allow_existing_copy and manifest_path.exists()):
-            raise ValueError(
-                "Refusing to mutate source project directory in-place. "
-                "Provide a distinct output_dir (or pass allow_existing_copy=True on a managed copy "
-                f"containing {MANIFEST_FILENAME})."
-            )
-    else:
-        if src_dir.is_relative_to(out_dir) or out_dir.is_relative_to(src_dir):
-            raise ValueError(
-                "Refusing overlapping source/output directories (parent or child path containment detected)."
-            )
-        if not out_dir.exists():
-            shutil.copytree(src_dir, out_dir)
-        elif not allow_existing_copy:
-            if any(out_dir.iterdir()):
-                if not manifest_path.exists():
-                    raise ValueError(
-                        f"Refusing to overwrite non-empty directory without {MANIFEST_FILENAME} manifest. "
-                        "Provide a new or empty output_dir."
-                    )
-                shutil.rmtree(out_dir)
-                shutil.copytree(src_dir, out_dir)
-            else:
-                out_dir.rmdir()
-                shutil.copytree(src_dir, out_dir)
-
+    out_dir, manifest_path = _prepare_isolated_copy_dir(
+        source_project=source_project,
+        output_dir=output_dir,
+        manifest_filename=MANIFEST_FILENAME,
+        allow_existing_copy=allow_existing_copy,
+    )
     eprj3_file, epcb2_file = _find_eprj3_and_epcb2(out_dir)
 
     # Load previous ECO manifest if present (enables clean delete-old / create-new replacement)
@@ -395,3 +492,166 @@ def writeback_thermal_vias(
                     _run_cli(cli_bin, ["session", "close", "--session", sid, "--destroy"])
                 except Exception:
                     pass
+
+
+def writeback_trace_widening(
+    source_project: Path | str,
+    output_dir: Path | str,
+    planned_tracks: list[dict[str, Any]],
+    cli_bin: str | None = None,
+    allow_existing_copy: bool = False,
+) -> dict[str, Any]:
+    """Idempotently widen planned PCB LINE tracks in an isolated .eprj3 copy via lceda-pro CLI.
+
+    Maintains `.eprj3-thermo-tracks.json` recording each managed track's original width and target width,
+    and verifies updated live LINE widths directly on disk in `.epcb2`.
+    """
+    cli_bin = cli_bin or os.environ.get("LCEDA_CLI_BIN", "lceda-pro")
+    out_dir, manifest_path = _prepare_isolated_copy_dir(
+        source_project=source_project,
+        output_dir=output_dir,
+        manifest_filename=TRACK_MANIFEST_FILENAME,
+        allow_existing_copy=allow_existing_copy,
+    )
+    eprj3_file, epcb2_file = _find_eprj3_and_epcb2(out_dir)
+
+    previous_manifest: dict[str, Any] = {}
+    prev_by_id: dict[str, dict[str, Any]] = {}
+    if manifest_path.exists():
+        previous_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for item in previous_manifest.get("tracks", []):
+            if item.get("track_id"):
+                prev_by_id[str(item["track_id"])] = item
+
+    cli_tracks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for pt in planned_tracks:
+        tid = str(pt.get("track_id") or "")
+        if not tid or tid in seen_ids:
+            continue
+        target_w_mm = float(pt.get("target_width_mm") or 0.0)
+        if target_w_mm <= 0.0:
+            raise ValueError(f"Invalid target_width_mm for track {tid!r}: {target_w_mm!r}")
+        seen_ids.add(tid)
+        cli_tracks.append(
+            {
+                "id": tid,
+                "net": str(pt.get("net") or ""),
+                "layer": str(pt.get("layer") or ""),
+                "current_width_mm": float(pt.get("current_width_mm") or target_w_mm),
+                "target_width_mm": target_w_mm,
+                "targetWidthMil": round(target_w_mm * MM_TO_MIL, 3),
+            }
+        )
+
+    if not cli_tracks:
+        return {
+            "status": "skipped_empty",
+            "project_name": eprj3_file.name,
+            "modified_count": 0,
+            "disk_verified_count": 0,
+            "residual_active_sessions": 0,
+            "manifest_file": TRACK_MANIFEST_FILENAME,
+            "eco_round": int(previous_manifest.get("eco_round", 0)),
+        }
+
+    session_id: str | None = None
+    t0 = time.perf_counter()
+    try:
+        open_res = _run_cli(cli_bin, ["open", "--path", str(eprj3_file), "--headless"])
+        if not open_res.get("ok"):
+            raise RuntimeError(f"CLI open failed: {open_res}")
+        session_id = str(open_res["value"]["sessionId"])
+        cli_mode = str(open_res["value"].get("mode", "UNKNOWN"))
+
+        res_mod = _run_cli(
+            cli_bin,
+            [
+                "invoke",
+                "--session",
+                session_id,
+                "--code",
+                _WIDEN_TRACKS_JS,
+                "--args",
+                json.dumps({"tracks": cli_tracks}),
+            ],
+            timeout=120,
+        )
+        if not res_mod.get("ok"):
+            raise RuntimeError(f"CLI trace widening invoke failed: {res_mod}")
+        mv = res_mod["value"]
+        modified_list = mv.get("modified", [])
+
+        # Verify disk flush onto .epcb2
+        target_mil_map = {t["id"]: t["targetWidthMil"] for t in cli_tracks}
+        disk_verified = 0
+        for _ in range(15):
+            live_lines = _read_live_lines_on_disk(epcb2_file)
+            disk_verified = sum(
+                1
+                for tid, exp_mil in target_mil_map.items()
+                if tid in live_lines and abs(float(live_lines[tid].get("width", -1.0)) - exp_mil) <= 0.25
+            )
+            if disk_verified == len(target_mil_map):
+                break
+            time.sleep(0.25)
+
+        close_res = _run_cli(cli_bin, ["session", "close", "--session", session_id, "--destroy"])
+        if not close_res.get("ok"):
+            raise RuntimeError(f"CLI close session failed: {close_res}")
+        session_id = None
+
+        # Persist sanitized ECO track-widening manifest preserving initial original_width_mm across rounds
+        eco_round = int(previous_manifest.get("eco_round", 0)) + 1
+        mod_by_id = {str(m["id"]): m for m in modified_list}
+        manifest_tracks: list[dict[str, Any]] = []
+        for t in cli_tracks:
+            tid = t["id"]
+            m_rec = mod_by_id.get(tid, {})
+            prev_rec = prev_by_id.get(tid)
+            orig_mm = (
+                float(prev_rec["original_width_mm"])
+                if prev_rec and prev_rec.get("original_width_mm") is not None
+                else round(float(m_rec.get("beforeWidthMil", t["current_width_mm"] * MM_TO_MIL)) * MIL_TO_MM, 4)
+            )
+            manifest_tracks.append(
+                {
+                    "track_id": tid,
+                    "net": str(m_rec.get("net", t["net"])),
+                    "layer": t["layer"],
+                    "original_width_mm": orig_mm,
+                    "target_width_mm": round(t["target_width_mm"], 4),
+                    "after_width_mm": round(float(m_rec.get("afterWidthMil", t["targetWidthMil"])) * MIL_TO_MM, 4),
+                }
+            )
+        manifest_data = {
+            "schema_version": "1.0.0",
+            "tool": "eprj3-thermo",
+            "project_name": eprj3_file.name,
+            "eco_round": eco_round,
+            "tracks": manifest_tracks,
+        }
+        manifest_path.write_text(json.dumps(manifest_data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        slist = _run_cli(cli_bin, ["session", "list"])
+        active_sessions = [s for s in slist.get("value", []) if s.get("status") != "closed"]
+
+        return {
+            "status": "written",
+            "project_name": eprj3_file.name,
+            "cli_mode": cli_mode,
+            "eco_round": eco_round,
+            "modified_count": len(modified_list),
+            "disk_verified_count": disk_verified,
+            "saved": bool(mv.get("saved")),
+            "residual_active_sessions": len(active_sessions),
+            "manifest_file": TRACK_MANIFEST_FILENAME,
+            "tracks": manifest_tracks,
+            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+    finally:
+        if session_id is not None:
+            try:
+                _run_cli(cli_bin, ["session", "close", "--session", session_id, "--destroy"])
+            except Exception:
+                pass

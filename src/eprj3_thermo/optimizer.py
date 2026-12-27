@@ -7,6 +7,7 @@ double-checking, guaranteeing zero foreign-net short circuits.
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any
 
@@ -23,8 +24,10 @@ from eprj3_thermo.solver import (
 __all__ = [
     "analyze_dc_bottleneck_tracks",
     "evaluate_before_after",
+    "evaluate_trace_widening_before_after",
     "generate_sweep_markdown",
     "plan_thermal_vias",
+    "plan_trace_widening",
     "run_design_sweep",
 ]
 
@@ -829,3 +832,356 @@ def generate_sweep_markdown(sweep_result: dict[str, Any]) -> str:
         ]
     )
     return "\n".join(lines)
+
+
+def _min_dist_to_polygon_rings_mm(
+    px: float,
+    py: float,
+    rings_mm: list[list[list[float]]],
+    is_fill: bool = True,
+    stroke_half_w: float = 0.0,
+) -> float:
+    """Exact minimum distance from point (px, py) to a filled/stroked multi-ring polygon (0.0 if inside)."""
+    if not rings_mm:
+        return math.inf
+    inside_evenodd = False
+    min_d = math.inf
+    for ring in rings_mm:
+        n = len(ring)
+        if n < 2:
+            continue
+        if is_fill and n >= 3:
+            for i in range(n):
+                x0, y0 = float(ring[i][0]), float(ring[i][1])
+                x1, y1 = float(ring[(i + 1) % n][0]), float(ring[(i + 1) % n][1])
+                d = _point_to_segment_dist_mm(px, py, x0, y0, x1, y1)
+                if d < min_d:
+                    min_d = d
+                if (y0 > py) != (y1 > py):
+                    x_int = x0 + (py - y0) * (x1 - x0) / (y1 - y0)
+                    if px < x_int:
+                        inside_evenodd = not inside_evenodd
+        if (not is_fill) or stroke_half_w > 0.0:
+            for i in range(n - 1):
+                x0, y0 = float(ring[i][0]), float(ring[i][1])
+                x1, y1 = float(ring[i + 1][0]), float(ring[i + 1][1])
+                d = max(0.0, _point_to_segment_dist_mm(px, py, x0, y0, x1, y1) - stroke_half_w)
+                if d < min_d:
+                    min_d = d
+            if n >= 3:
+                lx, ly = float(ring[-1][0]), float(ring[-1][1])
+                fx, fy = float(ring[0][0]), float(ring[0][1])
+                if math.hypot(lx - fx, ly - fy) > 1e-9:
+                    d = max(0.0, _point_to_segment_dist_mm(px, py, lx, ly, fx, fy) - stroke_half_w)
+                    if d < min_d:
+                        min_d = d
+    if is_fill and inside_evenodd:
+        return 0.0
+    return min_d
+
+
+def _same_layer_track_clearance_dist_mm(
+    px: float,
+    py: float,
+    layer_id: int,
+    target_net: str,
+    board_data: dict[str, Any],
+    clearance_mm: float,
+    board_edge_margin_mm: float,
+) -> float:
+    """Compute effective minimum distance from centerline point (px, py) to same-layer foreign obstacles & edges.
+
+    Board/cutout edges are normalized to `d_edge - board_edge_margin_mm + clearance_mm` so that
+    `2.0 * (min_obstacle_dist - clearance_mm)` simultaneously enforces both `clearance_mm` and `board_edge_margin_mm`.
+    """
+    min_d = math.inf
+
+    # 1. Same-layer foreign-net tracks
+    for trk in board_data.get("tracks", []):
+        if trk.get("net") == target_net or int(trk.get("layer_id", -1)) != layer_id:
+            continue
+        hw = 0.5 * float(trk.get("width_mm", 0.0))
+        pts = trk.get("points_mm") or []
+        for k in range(len(pts) - 1):
+            d = max(0.0, _point_to_segment_dist_mm(px, py, pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1]) - hw)
+            if d < min_d:
+                min_d = d
+
+    # 2. Foreign-net vias spanning this layer
+    for via in board_data.get("vias", []):
+        if via.get("net") == target_net:
+            continue
+        v_layers = via.get("layers") or []
+        if v_layers and layer_id not in v_layers:
+            continue
+        vr = 0.5 * float(via.get("via_diameter_mm", 0.6))
+        d = max(0.0, math.hypot(px - via["center_mm"][0], py - via["center_mm"][1]) - vr)
+        if d < min_d:
+            min_d = d
+
+    # 3. Same-layer foreign-net pads
+    for pad in board_data.get("pads", []):
+        if pad.get("net") == target_net:
+            continue
+        if layer_id not in (pad.get("layers") or []):
+            continue
+        poly = pad.get("polygon_mm") or []
+        if len(poly) >= 3:
+            d = _min_dist_to_polygon_rings_mm(px, py, [poly], is_fill=True)
+        else:
+            cx, cy = pad["center_mm"]
+            d = max(0.0, math.hypot(px - cx, py - cy) - _pad_fallback_radius_mm(pad))
+        if d < min_d:
+            min_d = d
+
+    # 4. Same-layer foreign-net pours & fills
+    for pour in board_data.get("pours", []):
+        if pour.get("net") == target_net or int(pour.get("layer_id", -1)) != layer_id:
+            continue
+        rings = pour.get("rings_mm") or []
+        if not rings:
+            continue
+        is_fill = bool(pour.get("fill", True))
+        sw_mm = float(pour.get("stroke_width_mm", 0.0) or 0.0)
+        stroke_hw = 0.5 * sw_mm if sw_mm > 0.0 else (0.075 if not is_fill else 0.0)
+        d = _min_dist_to_polygon_rings_mm(px, py, rings, is_fill=is_fill, stroke_half_w=stroke_hw)
+        if d < min_d:
+            min_d = d
+
+    # 5. Keepout regions affecting routing/copper on this layer or multi-layer (12)
+    for ko in board_data.get("keepouts", []):
+        klid = int(ko.get("layer_id", 12))
+        if klid not in (12, layer_id):
+            continue
+        proh = [str(p).upper() for p in (ko.get("prohibit") or [])]
+        if proh and not any(p in ("ALL", "ROUTE", "WIRE", "COPPER") for p in proh):
+            continue
+        rings = ko.get("rings_mm") or []
+        if rings:
+            d = _min_dist_to_polygon_rings_mm(px, py, rings, is_fill=True)
+            if d < min_d:
+                min_d = d
+
+    # 6. NPTH mounting/slotted holes
+    for hole in board_data.get("npth_holes", []):
+        x0, y0, x1, y1, hr = hole_capsule_mm(hole)
+        d = max(0.0, _point_to_segment_dist_mm(px, py, x0, y0, x1, y1) - hr)
+        if d < min_d:
+            min_d = d
+
+    # 7. Board outline & internal cutouts (normalized by board_edge_margin_mm)
+    board_info = board_data.get("board") or {}
+    edge_rings: list[list[list[float]]] = []
+    if len(board_info.get("outline_mm") or []) >= 3:
+        edge_rings.append(board_info["outline_mm"])
+    for cutout in board_info.get("cutouts_mm") or []:
+        if len(cutout) >= 3:
+            edge_rings.append(cutout)
+    for ring in edge_rings:
+        n = len(ring)
+        for i in range(n):
+            x0, y0 = float(ring[i][0]), float(ring[i][1])
+            x1, y1 = float(ring[(i + 1) % n][0]), float(ring[(i + 1) % n][1])
+            d_edge = _point_to_segment_dist_mm(px, py, x0, y0, x1, y1)
+            eff_d = d_edge - board_edge_margin_mm + clearance_mm
+            if eff_d < min_d:
+                min_d = eff_d
+
+    return min_d
+
+
+def plan_trace_widening(
+    board_data: dict[str, Any],
+    sim_result: CoupledSimulationResult,
+    clearance_mm: float = 0.25,
+    board_edge_margin_mm: float = 0.5,
+    max_width_mm: float = 6.0,
+) -> dict[str, Any]:
+    """Plan obstacle-avoiding trace widening for DC bottleneck tracks while preventing foreign-net shorts."""
+    for name, val, check in (
+        ("clearance_mm", clearance_mm, lambda v: v >= 0.0),
+        ("board_edge_margin_mm", board_edge_margin_mm, lambda v: v >= 0.0),
+        ("max_width_mm", max_width_mm, lambda v: v > 0.0),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or not check(float(val)):
+            raise ValueError(f"Invalid trace widening parameter {name!r}: got {val!r}")
+
+    advisories = sim_result.summary.get("dc_bottleneck_advisories") or []
+    track_by_id = {str(t.get("id", "")): t for t in board_data.get("tracks", [])}
+
+    planned_tracks: list[dict[str, Any]] = []
+    skipped_tracks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for adv in advisories:
+        if adv.get("advisory_kind") != "track":
+            continue
+        tid = str(adv.get("track_id") or "")
+        if not tid or tid in seen_ids or tid not in track_by_id:
+            continue
+        seen_ids.add(tid)
+        trk = track_by_id[tid]
+        net = str(trk.get("net") or adv.get("net") or "")
+        lid = int(trk.get("layer_id", adv.get("layer_id") or 1))
+        cur_w = float(trk.get("width_mm") or adv.get("current_width_mm") or 0.0)
+        rec_w = float(adv.get("recommended_width_mm") or cur_w)
+        pts = trk.get("points_mm") or []
+        if cur_w <= 0.0 or len(pts) < 2:
+            continue
+
+        # Sample along every polyline segment of the target track (step <= 0.25 mm)
+        min_obs_dist = math.inf
+        for k in range(len(pts) - 1):
+            x0, y0 = float(pts[k][0]), float(pts[k][1])
+            x1, y1 = float(pts[k + 1][0]), float(pts[k + 1][1])
+            seg_len = math.hypot(x1 - x0, y1 - y0)
+            n_st = max(2, int(math.ceil(seg_len / 0.25)))
+            for s in range(n_st + 1):
+                frac = s / n_st
+                sx = x0 + frac * (x1 - x0)
+                sy = y0 + frac * (y1 - y0)
+                d = _same_layer_track_clearance_dist_mm(
+                    sx, sy, lid, net, board_data, float(clearance_mm), float(board_edge_margin_mm)
+                )
+                if d < min_obs_dist:
+                    min_obs_dist = d
+
+        safe_max_w = (
+            max(cur_w, 2.0 * (min_obs_dist - float(clearance_mm)))
+            if math.isfinite(min_obs_dist)
+            else float(max_width_mm)
+        )
+        target_w = min(rec_w, safe_max_w, float(max_width_mm))
+        entry = {
+            "track_id": tid,
+            "net": net,
+            "layer": str(adv.get("layer") or f"Layer_{lid}"),
+            "layer_id": lid,
+            "current_width_mm": round(cur_w, 3),
+            "recommended_width_mm": round(rec_w, 3),
+            "safe_max_width_mm": round(safe_max_w, 3),
+            "min_obstacle_dist_mm": round(min_obs_dist, 3) if math.isfinite(min_obs_dist) else None,
+        }
+        if target_w <= cur_w + 0.05:
+            entry["target_width_mm"] = round(cur_w, 3)
+            entry["status"] = "skipped_clearance"
+            entry["message"] = (
+                f"走线 {tid}（{net}）受同层异网/板边安全间距限制（安全上限 {safe_max_w:.2f} mm），已安全跳过加宽。"
+            )
+            skipped_tracks.append(entry)
+        else:
+            entry["target_width_mm"] = round(target_w, 3)
+            entry["status"] = "planned"
+            entry["message"] = (
+                f"走线 {tid}（{net}，{entry['layer']}）规划由 {cur_w:.2f} mm 加宽至 {target_w:.2f} mm"
+                f"（安全上限 {safe_max_w:.2f} mm，满足 {clearance_mm:.2f} mm 同层异网间距）。"
+            )
+            planned_tracks.append(entry)
+
+    if planned_tracks:
+        status = "planned"
+        msg = f"共规划 {len(planned_tracks)} 条安全避障加宽走线（跳过受限 {len(skipped_tracks)} 条）。"
+    elif skipped_tracks:
+        status = "skipped_clearance"
+        msg = f"候选瓶颈走线（{len(skipped_tracks)} 条）均受同层异网或板边间距限制，已安全跳过。"
+    else:
+        status = "no_bottlenecks"
+        msg = "未发现需要单层加宽的超载流瓶颈走线。"
+
+    return {
+        "status": status,
+        "clearance_mm": float(clearance_mm),
+        "board_edge_margin_mm": float(board_edge_margin_mm),
+        "max_width_mm": float(max_width_mm),
+        "planned_tracks": planned_tracks,
+        "skipped_tracks": skipped_tracks,
+        "planned_count": len(planned_tracks),
+        "message": msg,
+    }
+
+
+def evaluate_trace_widening_before_after(
+    board_data: dict[str, Any],
+    sim_config: dict[str, Any],
+    widening_plan: dict[str, Any],
+    before_result: CoupledSimulationResult | None = None,
+) -> dict[str, Any]:
+    """Deep-copy board_data with widened tracks, re-run coupled simulation, and quantify IR-Drop/J/T delta."""
+    if before_result is None:
+        before_result = run_coupled_simulation(board_data, sim_config)
+    planned_tracks = widening_plan.get("planned_tracks") or []
+
+    def _pick_pn(res: CoupledSimulationResult, net_hint: str | None) -> dict[str, Any] | None:
+        pns = res.summary.get("power_nets") or []
+        if net_hint:
+            for p in pns:
+                if p.get("net") == net_hint and not p.get("is_return_path"):
+                    return p
+        for p in pns:
+            if not p.get("is_return_path"):
+                return p
+        return pns[0] if pns else None
+
+    net_hint = planned_tracks[0]["net"] if planned_tracks else None
+    pn_b = _pick_pn(before_result, net_hint)
+    t_top_b = float(before_result.summary["thermal"]["T_top_max_c"])
+    t_bot_b = float(before_result.summary["thermal"]["T_bot_max_c"])
+
+    if not planned_tracks:
+        ir_b = float(pn_b["ir_drop_mv"]) if pn_b else 0.0
+        j_b = float(pn_b["j_peak_amm2"]) if pn_b else 0.0
+        return {
+            "before": before_result,
+            "after": before_result,
+            "comparison": {
+                "tracks_widened": 0,
+                "ir_drop_before_mv": round(ir_b, 3),
+                "ir_drop_after_mv": round(ir_b, 3),
+                "delta_ir_drop_mv": 0.0,
+                "j_peak_before_amm2": round(j_b, 2),
+                "j_peak_after_amm2": round(j_b, 2),
+                "delta_j_peak_amm2": 0.0,
+                "T_top_before_c": round(t_top_b, 2),
+                "T_top_after_c": round(t_top_b, 2),
+                "delta_T_top_c": 0.0,
+                "T_bot_before_c": round(t_bot_b, 2),
+                "T_bot_after_c": round(t_bot_b, 2),
+                "delta_T_bot_c": 0.0,
+            },
+        }
+
+    bp_after = copy.deepcopy(board_data)
+    width_map = {str(pt["track_id"]): float(pt["target_width_mm"]) for pt in planned_tracks}
+    for trk in bp_after.get("tracks", []):
+        tid = str(trk.get("id", ""))
+        if tid in width_map:
+            trk["width_mm"] = width_map[tid]
+
+    after_result = run_coupled_simulation(bp_after, sim_config)
+    pn_a = _pick_pn(after_result, net_hint)
+    ir_b = float(pn_b["ir_drop_mv"]) if pn_b else 0.0
+    ir_a = float(pn_a["ir_drop_mv"]) if pn_a else 0.0
+    j_b = float(pn_b["j_peak_amm2"]) if pn_b else 0.0
+    j_a = float(pn_a["j_peak_amm2"]) if pn_a else 0.0
+    t_top_a = float(after_result.summary["thermal"]["T_top_max_c"])
+    t_bot_a = float(after_result.summary["thermal"]["T_bot_max_c"])
+
+    return {
+        "before": before_result,
+        "after": after_result,
+        "comparison": {
+            "tracks_widened": len(planned_tracks),
+            "ir_drop_before_mv": round(ir_b, 3),
+            "ir_drop_after_mv": round(ir_a, 3),
+            "delta_ir_drop_mv": round(ir_a - ir_b, 3),
+            "j_peak_before_amm2": round(j_b, 2),
+            "j_peak_after_amm2": round(j_a, 2),
+            "delta_j_peak_amm2": round(j_a - j_b, 2),
+            "T_top_before_c": round(t_top_b, 2),
+            "T_top_after_c": round(t_top_a, 2),
+            "delta_T_top_c": round(t_top_a - t_top_b, 2),
+            "T_bot_before_c": round(t_bot_b, 2),
+            "T_bot_after_c": round(t_bot_a, 2),
+            "delta_T_bot_c": round(t_bot_a - t_bot_b, 2),
+        },
+    }
