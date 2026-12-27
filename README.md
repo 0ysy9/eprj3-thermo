@@ -33,11 +33,12 @@
    - **2.5D 稳态热场**：叠加器件功耗与焦耳热，计入普通过孔（`vias_applied`）与跨层 PTH 焊盘铜筒（`pth_barrels_applied`）垂直导热，支持 `fr4` 与 `aluminum_mcpcb`，能量守恒相对误差 $< 10^{-11}$。
    - **解耦准静态 Biot–Savart 近场磁**：电流求解网格与磁场观测网格独立配置（如电流 `0.25 mm`、磁观测 `0.50 mm`），兼顾精度与速度。
    - **EMI 跨参考平面分割检查**：自动识别走线跨越相邻参考平面缝隙的坐标与缝长。
-3. **避障规划与 CLI 幂等回写层（`optimizer` + `writeback`）**：
-   - 使用 `scipy.ndimage.distance_transform_edt` 对全层异网铜皮、禁布区、非金属化孔与板边计算安全距离，并做矢量级二次复核，确保零异网短路；空间不足时安全跳过并告警。
-   - CLI 回写强制操作独立副本目录，单会话批量写入并维护 `.eprj3-thermo-vias.json` 清单，实现多轮 ECO 改版「删旧建新」无重复叠加，并可重开新会话核验且确保残留活动会话为 `0`。
+3. **避障规划与热+电双闭环 CLI 幂等回写层（`optimizer` + `writeback`）**：
+   - **散热过孔避障规划**：使用 `scipy.ndimage.distance_transform_edt`（四周补零）对全层异网铜皮、禁布区、金属化/非金属化圆孔及槽孔与板边/内孔计算安全距离，并做矢量级二次复核，确保零异网短路；空间不足时安全跳过并告警。
+   - **瓶颈走线安全避障加宽**：`plan_trace_widening()` 沿瓶颈走线逐段采样核查同层异网障碍与板边安全间距，支持离线前后电热量化对比（`evaluate_trace_widening_before_after()`，案例 1 将 `PWR_DRAIN` `1.00 mm` 窄颈安全加宽至 `4.08 mm` 后压降 `47.06 → 36.17 mV`、峰值电流密度 `142.86 → 75.23 A/mm²`、顶层峰值温度 `194.01 → 180.82 °C`）。
+   - **隔离副本幂等 ECO 写回**：`writeback_thermal_vias()`（维护 `.eprj3-thermo-vias.json`，支持多轮替换与零孔清空）与 `writeback_trace_widening()`（维护 `.eprj3-thermo-tracks.json` 记录原始/目标线宽并落盘校验）均强制操作独立副本并确保残留活动会话为 `0`。
 4. **单文件交互式 HTML 报告与 MCP Server（`report` + `cli` + `mcp_server`）**：
-   - `thermal_emi_report.html` 与 `transient_report.html` 均零外部 CDN、严格 RFC 8259 JSON（无 `NaN`），支持 `顶层温度场`、`底层温度场`、`DC 压降与电流密度`、`近场磁通密度 |B|`、**优化前 / 优化后对比滑块**以及瞬态阶跃/脉冲温升曲线交互查看。
+   - `thermal_emi_report.html`、`transient_report.html` 与 `sweep_report.html` 均零外部 CDN、严格 RFC 8259 JSON（无 `NaN`），支持多物理场热力图、**优化前 / 优化后对比滑块**、瞬态阶跃/脉冲温升曲线与四方案内联 SVG 选型对比图。
    - stdio MCP Server 同时兼容 `mcp 1.x` 与 `mcp 2.x`，暴露 6 个确定性工具。
 
 ---
@@ -83,7 +84,7 @@
 > - **铜电导率温度修正（`--temp-dependent-cu`）**：按全板所有热层最大格点温差迭代收敛（案例 1 在 `0.50 mm` 下经 3 轮收敛：峰值由 `194.01 °C` 升至 `199.77 °C`，压降由 `47.06 mV` 升至 `69.23 mV`）。
 > - **非线性自然对流与热辐射（`--nonlinear-convection`，默认发射率 $\varepsilon=0.85$）**：逐单元迭代耦合 $h_{\text{conv}}(T) \propto \Delta T^{0.25}$ 与 Stefan–Boltzmann 辐射项（案例 1 经 4 轮收敛至 `161.53 °C`，顶面等效均值 `16.85 W/(m²·K)`，能量守恒误差 `2.7×10⁻¹³`）。
 > - **Power + 回流地平面闭环磁场（`return_net` / 有符号 `current_a`）**：多网矢量叠加 3D 电流场计算近场 $|\mathbf{B}|$（测试板 $z=2\text{ mm}$ 下完整 `GND` 回流抵消近场 $|\mathbf{B}|$ 约 `27.5%`，加入平面分割槽后槽上方 $|\mathbf{B}|$ 抬升 `+26.1%`、全局峰值抬升 `+44.5%`）。
-> - **2.5D 瞬态热响应（`eprj3-thermo transient`）**：基于隐式 Backward Euler 单次 LU 分解支持阶跃与脉冲占空比负载（案例 1 阶跃热时间常数 $\tau_{63\%} \approx 30.15\text{ s}$，`600 s` 末温 `192.93 °C`，与稳态解偏差 `< 0.6%`）。
+> - **2.5D 瞬态热响应（`eprj3-thermo transient`）**：基于隐式 Backward Euler 支持阶跃与精确区间平均 PWM 脉冲负载（兼容 `--nonlinear-convection` 与非线性稳态严格同源收敛；案例 1 线性阶跃 $\tau_{63\%} \approx 30.15\text{ s}$，非线性辐射阶跃 $\tau_{63\%} \approx 19.56\text{ s}$ 且 `400 s` 收敛至 `161.24 °C` vs 稳态 `161.53 °C`）。
 
 ---
 
@@ -120,7 +121,7 @@ eprj3-thermo solve fixtures/derived/ch32h417_board_physics.json \
   --config fixtures/derived/ch32h417_sim_config.json \
   -o out/case2_ch32h417
 
-# 一键 4 方案工艺选型扫描（FR-4 1oz / 2oz / 1oz+自动散热过孔 / 单面铝基板，输出对比表）
+# 一键 4 方案工艺选型扫描（FR-4 1oz / 2oz / 1oz+自动散热过孔 / 单面铝基板，输出 JSON / Markdown / 零 CDN SVG HTML 报告）
 eprj3-thermo sweep fixtures/power_stage_2l/power_stage_2l.eprj3 \
   --config fixtures/power_stage_2l/sim_config_fr4.json \
   --threshold 100 \
@@ -140,7 +141,7 @@ eprj3-thermo transient fixtures/power_stage_2l/power_stage_2l.eprj3 \
   --duration-s 120 --dt-s 5 --load-mode step -o out/case1_transient
 ```
 
-生成完成后，直接用浏览器以 `file://` 打开 `out/case1_fr4/thermal_emi_report.html`（或 `out/case1_transient/transient_report.html`）即可交互查看温度场、压降/电流密度、近场 $|\mathbf{B}|$、**优化前 / 优化后对比滑块**与瞬态温升曲线。
+生成完成后，直接用浏览器以 `file://` 打开 `out/case1_fr4/thermal_emi_report.html`、`out/case1_sweep/sweep_report.html` 或 `out/case1_transient/transient_report.html`，即可交互查看多物理场热力图、**优化前 / 优化后对比滑块**、四方案选型对比图与瞬态温升曲线。
 
 ### 3. 可选：拉取外部开源原始工程并执行 CLI 实机回写复现
 
@@ -192,7 +193,7 @@ eprj3-thermo mcp
 2. `solve_electro_thermal_emi`：运行 2.5D DC IR-Drop、稳态热场、Biot–Savart 近场磁、EMI 跨分割检查与 DC 瓶颈走线加宽建议（支持 `temp_dependent_cu`、`cu_alpha_per_k`、`nonlinear_convection`、`emissivity`、`auto_heat` 参数），可选输出 HTML/Markdown 报告。
 3. `plan_and_writeback_vias`：执行全层 EDT 避障散热过孔规划（铝基板自动拦截；支持 `hole_diameter_mm` / `via_diameter_mm` / `force` 与 `temp_dependent_cu` / `cu_alpha_per_k` 参数透传），支持可选 `lceda-pro` CLI 独立副本幂等回写（含零孔 ECO 清空）与 Before/After 降温复算。
 4. `get_default_sim_config`：返回完整默认边界条件与材料配置模板。
-5. `run_design_sweep`：一键运行 4 方案工艺选型对比（FR-4 1oz/2oz/散热过孔阵列 vs 单面铝基板），可选输出 `sweep_summary.json` 与 `sweep_report.md`。
+5. `run_design_sweep`：一键运行 4 方案工艺选型对比（FR-4 1oz/2oz/散热过孔阵列 vs 单面铝基板），可选输出 `sweep_summary.json`、`sweep_report.md` 与零 CDN `sweep_report.html`。
 6. `run_transient_thermal`：运行 2.5D 隐式 Backward Euler 瞬态热响应求解（支持 `step` 阶跃与 `pulse` 精确平均占空比 PWM 脉冲），可选输出 `transient_summary.json` 与零 CDN `transient_report.html`。
 
 ---
