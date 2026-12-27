@@ -227,10 +227,14 @@ def generate_markdown_report(
             ]
         )
         for adv in advisories:
+            tid_txt = f"`{adv['track_id']}`" if adv.get("track_id") else "—"
+            cw_txt = f"`{adv['current_width_mm']:.2f} mm`" if adv.get("current_width_mm") is not None else "—"
+            rw_txt = f"**`{adv['recommended_width_mm']:.2f} mm`**" if adv.get("recommended_width_mm") is not None else "—"
+            red_pct = float(adv.get("estimated_j_reduction_pct") or 0.0)
+            red_txt = f"**`-{red_pct:.1f}%`**" if red_pct > 0.0 else "`—`"
             lines.append(
-                f"| `{adv['net']}` | `{adv['track_id']}` | `{adv['layer']}` | "
-                f"`{adv['current_width_mm']:.2f} mm` | **`{adv['recommended_width_mm']:.2f} mm`** | "
-                f"**`-{adv['estimated_j_reduction_pct']:.1f}%`** | {adv['recommendation']} |"
+                f"| `{adv['net']}` | {tid_txt} | `{adv['layer']}` | "
+                f"{cw_txt} | {rw_txt} | {red_txt} | {adv['recommendation']} |"
             )
 
     lines.extend(["", "## 4. EMI 跨参考平面分割与热环路检查", ""])
@@ -709,9 +713,12 @@ if (sb.power_nets && sb.power_nets.length) {{
     `</table>`;
   if (sb.dc_bottleneck_advisories && sb.dc_bottleneck_advisories.length) {{
     pnHtml += `<div class="notice warn"><b>工程优化建议（DC 瓶颈走线加宽）：</b><ul style="margin:4px 0 0 18px;padding:0;">` +
-      sb.dc_bottleneck_advisories.map(a =>
-        `<li>${{escHtml(a.net)}} [${{escHtml(a.layer)}} · ${{escHtml(a.track_id)}}]：线宽 ${{escHtml(a.current_width_mm)}} → <b>${{escHtml(a.recommended_width_mm)}} mm</b>（局部 J 降至 ${{escHtml(a.estimated_j_after_amm2)}} A/mm²，段内焦耳热预计降 -${{escHtml(a.estimated_local_joule_reduction_pct)}}%）</li>`
-      ).join("") + `</ul></div>`;
+      sb.dc_bottleneck_advisories.map(a => {{
+        if (a.advisory_kind === "track" || (a.track_id && a.recommended_width_mm > a.current_width_mm)) {{
+          return `<li>${{escHtml(a.net)}} [${{escHtml(a.layer)}} · ${{escHtml(a.track_id)}}]：线宽 ${{escHtml(a.current_width_mm)}} → <b>${{escHtml(a.recommended_width_mm)}} mm</b>（局部 J 降至 ${{escHtml(a.estimated_j_after_amm2)}} A/mm²，段内焦耳热预计降 -${{escHtml(a.estimated_local_joule_reduction_pct)}}%）</li>`;
+        }}
+        return `<li>${{escHtml(a.recommendation || (a.net + " 载流瓶颈建议检查铜厚或铺铜颈部"))}}</li>`;
+      }}).join("") + `</ul></div>`;
   }}
   document.getElementById("power-net-box").innerHTML = pnHtml;
 }} else {{

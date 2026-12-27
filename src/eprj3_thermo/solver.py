@@ -85,55 +85,44 @@ def get_default_sim_config() -> dict[str, Any]:
 
 def _validate_sim_config(cfg: dict[str, Any]) -> None:
     """Validate physical/numerical simulation parameters; raise ValueError on invalid inputs."""
-    for key in ("grid_mm", "b_field_grid_mm", "via_plating_um", "sigma_cu_s_m"):
+    def _check_float(key: str, *, gt: float | None = None, ge: float | None = None, le: float | None = None) -> float:
         raw = cfg.get(key)
+        if isinstance(raw, bool):
+            raise ValueError(f"Invalid sim_config parameter {key!r}: expected numeric value, got bool {raw!r}")
         try:
             val = float(raw)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid sim_config parameter {key!r}: expected finite number > 0, got {raw!r}") from exc
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"Invalid sim_config parameter {key!r}: must be > 0, got {val!r}")
+            raise ValueError(f"Invalid sim_config parameter {key!r}: expected finite number, got {raw!r}") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"Invalid sim_config parameter {key!r}: must be finite, got {val!r}")
+        if gt is not None and not (val > gt):
+            raise ValueError(f"Invalid sim_config parameter {key!r}: must be > {gt}, got {val!r}")
+        if ge is not None and not (val >= ge):
+            raise ValueError(f"Invalid sim_config parameter {key!r}: must be >= {ge}, got {val!r}")
+        if le is not None and not (val <= le):
+            raise ValueError(f"Invalid sim_config parameter {key!r}: must be <= {le}, got {val!r}")
+        return val
 
-    for key in ("h_top", "h_bot"):
-        raw = cfg.get(key)
-        try:
-            val = float(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid sim_config parameter {key!r}: expected finite number >= 0, got {raw!r}") from exc
-        if not math.isfinite(val) or val < 0.0:
-            raise ValueError(f"Invalid sim_config parameter {key!r}: must be >= 0, got {val!r}")
+    for key in (
+        "grid_mm",
+        "b_field_grid_mm",
+        "via_plating_um",
+        "sigma_cu_s_m",
+        "j_limit_amm2",
+        "electro_thermal_tol_c",
+        "nonlinear_tol_c",
+    ):
+        _check_float(key, gt=0.0)
+
+    h_top_val = _check_float("h_top", ge=0.0)
+    h_bot_val = _check_float("h_bot", ge=0.0)
 
     if cfg.get("copper_oz") is not None:
-        raw_oz = cfg["copper_oz"]
-        try:
-            oz = float(raw_oz)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"Invalid sim_config parameter 'copper_oz': expected finite number > 0, got {raw_oz!r}"
-            ) from exc
-        if not math.isfinite(oz) or oz <= 0.0:
-            raise ValueError(f"Invalid sim_config parameter 'copper_oz': must be > 0, got {oz!r}")
+        _check_float("copper_oz", gt=0.0)
 
-    raw_z = cfg.get("z_mm")
-    try:
-        z_val = float(raw_z)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid sim_config parameter 'z_mm': expected finite real number, got {raw_z!r}") from exc
-    if not math.isfinite(z_val):
-        raise ValueError(f"Invalid sim_config parameter 'z_mm': must be finite, got {z_val!r}")
+    _check_float("z_mm")
+    eps_val = _check_float("emissivity", ge=0.0, le=1.0)
 
-    raw_eps = cfg.get("emissivity", 0.85)
-    if isinstance(raw_eps, bool):
-        raise ValueError(f"Invalid sim_config parameter 'emissivity': expected number in [0, 1], got {raw_eps!r}")
-    try:
-        eps_val = float(raw_eps)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid sim_config parameter 'emissivity': expected number in [0, 1], got {raw_eps!r}") from exc
-    if not math.isfinite(eps_val) or not (0.0 <= eps_val <= 1.0):
-        raise ValueError(f"Invalid sim_config parameter 'emissivity': must be in [0, 1], got {eps_val!r}")
-
-    h_top_val = float(cfg["h_top"])
-    h_bot_val = float(cfg["h_bot"])
     nl_enabled = bool(cfg.get("nonlinear_convection", False))
     if h_top_val == 0.0 and h_bot_val == 0.0 and (not nl_enabled or eps_val == 0.0):
         raise ValueError(
@@ -141,17 +130,10 @@ def _validate_sim_config(cfg: dict[str, Any]) -> None:
             "has no steady-state heat sink and produces a singular system."
         )
 
-    raw_nltol = cfg.get("nonlinear_tol_c", 0.1)
-    try:
-        nltol_val = float(raw_nltol)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid sim_config parameter 'nonlinear_tol_c': expected > 0, got {raw_nltol!r}") from exc
-    if not math.isfinite(nltol_val) or nltol_val <= 0.0:
-        raise ValueError(f"Invalid sim_config parameter 'nonlinear_tol_c': must be > 0, got {nltol_val!r}")
-
-    raw_nlit = cfg.get("nonlinear_max_iter", 8)
-    if isinstance(raw_nlit, bool) or not isinstance(raw_nlit, int) or raw_nlit < 1:
-        raise ValueError(f"Invalid sim_config parameter 'nonlinear_max_iter': must be int >= 1, got {raw_nlit!r}")
+    for key in ("electro_thermal_max_iter", "nonlinear_max_iter"):
+        raw_it = cfg.get(key)
+        if isinstance(raw_it, bool) or not isinstance(raw_it, int) or raw_it < 1:
+            raise ValueError(f"Invalid sim_config parameter {key!r}: must be int >= 1, got {raw_it!r}")
 
 
 def merge_sim_config(user_cfg: dict[str, Any] | None) -> dict[str, Any]:
@@ -1080,10 +1062,14 @@ def solve_thermal_transient_2p5d(
     pulse_period_s: float = 10.0,
     duty_cycle: float = 0.5,
     steady_t_top_max_c: float | None = None,
+    nonlinear_convection: bool = False,
+    emissivity: float = 0.85,
 ) -> dict[str, Any]:
-    """Solve 2.5D transient thermal response via implicit Backward Euler with a single LU factorization.
+    """Solve 2.5D transient thermal response via implicit Backward Euler.
 
-    Supports `load_mode="step"` (constant step power) and `load_mode="pulse"` (periodic PWM duty cycle).
+    Uses a single CSC LU factorization when `nonlinear_convection=False` (constant h), and per-step
+    temperature-dependent convection + linearized Stefan-Boltzmann radiation when `nonlinear_convection=True`.
+    Supports `load_mode="step"` (constant step power) and `load_mode="pulse"` (exact interval-averaged PWM).
     """
     if not math.isfinite(float(duration_s)) or float(duration_s) <= 0.0:
         raise ValueError(f"duration_s must be > 0, got {duration_s!r}")
@@ -1129,28 +1115,33 @@ def solve_thermal_transient_2p5d(
     c_vec = sys_th["c_vec"]
     c_over_dt = c_vec / float(dt_s)
 
-    diag_ss = sys_th["diag_cond"].copy()
-    b_amb = np.zeros(n_nodes, dtype=np.float64)
-    g_top = h_top * dA
-    g_bot = h_bot * dA
-    diag_ss[top_ids] += g_top
-    b_amb[top_ids] += g_top * t_amb_c
-    diag_ss[bot_ids] += g_bot
-    b_amb[bot_ids] += g_bot * t_amb_c
-
     diag_idx = np.arange(n_nodes, dtype=np.int32)
-    M_csc = sparse.coo_matrix(
-        (
-            np.concatenate([sys_th["vals_off"], diag_ss + c_over_dt]),
-            (np.concatenate([sys_th["rows_off"], diag_idx]), np.concatenate([sys_th["cols_off"], diag_idx])),
-        ),
-        shape=(n_nodes, n_nodes),
-    ).tocsc()
-    lu = splu(M_csc)
+    rows_all = np.concatenate([sys_th["rows_off"], diag_idx])
+    cols_all = np.concatenate([sys_th["cols_off"], diag_idx])
+    vals_off = sys_th["vals_off"]
+    diag_cond = sys_th["diag_cond"]
+
+    lu = None
+    b_amb = np.zeros(n_nodes, dtype=np.float64)
+    if not nonlinear_convection:
+        diag_ss = diag_cond.copy()
+        g_top = h_top * dA
+        g_bot = h_bot * dA
+        diag_ss[top_ids] += g_top
+        b_amb[top_ids] += g_top * t_amb_c
+        diag_ss[bot_ids] += g_bot
+        b_amb[bot_ids] += g_bot * t_amb_c
+
+        M_csc = sparse.coo_matrix(
+            (np.concatenate([vals_off, diag_ss + c_over_dt]), (rows_all, cols_all)),
+            shape=(n_nodes, n_nodes),
+        ).tocsc()
+        lu = splu(M_csc)
 
     t_start = float(t_amb_c if t_init_c is None else t_init_c)
     T_vec = np.full(n_nodes, t_start, dtype=np.float64)
     n_steps = max(1, int(math.ceil(float(duration_s) / float(dt_s))))
+    t_amb_k = t_amb_c + 273.15
 
     t_hist = [0.0]
     t_top_max_hist = [round(t_start, 3)]
@@ -1165,8 +1156,32 @@ def solve_thermal_transient_2p5d(
             scale = 1.0
         else:
             scale = _pwm_interval_avg_duty(t_prev, t_cur, float(pulse_period_s), float(duty_cycle))
-        rhs = c_over_dt * T_vec + scale * p_vec + b_amb
-        T_vec = lu.solve(rhs)
+        if not nonlinear_convection:
+            rhs = c_over_dt * T_vec + scale * p_vec + b_amb
+            T_vec = lu.solve(rhs)
+        else:
+            t_top_cur = T_vec[top_ids]
+            t_bot_cur = T_vec[bot_ids]
+            h_conv_top = h_top * np.power(np.maximum(np.maximum(t_top_cur - t_amb_c, 0.0) / 50.0, 0.1), 0.25)
+            h_conv_bot = h_bot * np.power(np.maximum(np.maximum(t_bot_cur - t_amb_c, 0.0) / 50.0, 0.1), 0.25)
+            t_top_k = np.maximum(t_top_cur + 273.15, 1.0)
+            t_bot_k = np.maximum(t_bot_cur + 273.15, 1.0)
+            h_rad_top = emissivity * SIGMA_SB * (t_top_k + t_amb_k) * (t_top_k * t_top_k + t_amb_k * t_amb_k)
+            h_rad_bot = emissivity * SIGMA_SB * (t_bot_k + t_amb_k) * (t_bot_k * t_bot_k + t_amb_k * t_amb_k)
+            g_top_vec = (h_conv_top + h_rad_top) * dA
+            g_bot_vec = (h_conv_bot + h_rad_bot) * dA
+
+            diag_step = diag_cond + c_over_dt
+            diag_step[top_ids] += g_top_vec
+            diag_step[bot_ids] += g_bot_vec
+            rhs = c_over_dt * T_vec + scale * p_vec
+            rhs[top_ids] += g_top_vec * t_amb_c
+            rhs[bot_ids] += g_bot_vec * t_amb_c
+            M_csr = sparse.coo_matrix(
+                (np.concatenate([vals_off, diag_step]), (rows_all, cols_all)),
+                shape=(n_nodes, n_nodes),
+            ).tocsr()
+            T_vec = spsolve(M_csr, rhs)
         t_hist.append(round(t_cur, 4))
         t_top_max_hist.append(round(float(np.max(T_vec[top_ids])), 3))
         t_bot_max_hist.append(round(float(np.max(T_vec[bot_ids])), 3))
@@ -1194,6 +1209,8 @@ def solve_thermal_transient_2p5d(
     return {
         "substrate": substrate,
         "load_mode": mode,
+        "nonlinear_convection": bool(nonlinear_convection),
+        "emissivity": round(float(emissivity), 3),
         "duration_s": round(t_hist[-1], 4),
         "dt_s": float(dt_s),
         "n_steps": n_steps,
@@ -1489,16 +1506,20 @@ def analyze_dc_bottleneck_tracks(
     power_net_reports: list[dict[str, Any]],
     copper_thick_m: list[float] | float,
     j_limit_amm2: float = 35.0,
+    max_track_dist_mm: float = 2.0,
 ) -> list[dict[str, Any]]:
     """Read-only DC trace-widening advisor locating bottleneck track segments exceeding `j_limit_amm2`.
 
-    For each non-return power net with `j_peak_amm2 > j_limit_amm2`, finds the closest same-net,
-    same-layer track segment to `bottleneck_mm` and recommends:
-      recommended_width_mm = min(max(current_width_mm * (j_peak / j_limit), current_width_mm), 6.0)
-    along with estimated local current-density and local segment Joule-heat reduction.
+    For each non-return power net with `j_peak_amm2 > j_limit_amm2`:
+      - If a same-net, same-layer track lies within `max_track_dist_mm` (edge distance), recommends:
+          rec_w = max(cur_w, min(cur_w * (j_peak / j_limit), 6.0))
+        (never narrows wide tracks; when `cur_w >= 6.0`, emits `advisory_kind='copper_thickness_or_parallel_layer'`).
+      - If no track lies within `max_track_dist_mm`, emits `advisory_kind='pour_or_pad_neck'` with `track_id=None`.
     """
-    if not math.isfinite(float(j_limit_amm2)) or float(j_limit_amm2) <= 0.0:
+    if isinstance(j_limit_amm2, bool) or not math.isfinite(float(j_limit_amm2)) or float(j_limit_amm2) <= 0.0:
         raise ValueError(f"j_limit_amm2 must be > 0, got {j_limit_amm2!r}")
+    if isinstance(max_track_dist_mm, bool) or not math.isfinite(float(max_track_dist_mm)) or float(max_track_dist_mm) < 0.0:
+        raise ValueError(f"max_track_dist_mm must be >= 0, got {max_track_dist_mm!r}")
 
     copper_layers = board_data.get("copper_layers") or []
     layer_name_to_id = {str(c.get("name", "")): int(c["layer_id"]) for c in copper_layers}
@@ -1523,6 +1544,7 @@ def analyze_dc_bottleneck_tracks(
         # Rank same-net, same-layer tracks by edge distance (then narrower width, then center distance)
         best_key: tuple[float, float, float] | None = None
         best_trk: dict[str, Any] | None = None
+        best_edge_dist = math.inf
         best_center_dist = math.inf
         for trk in tracks:
             if trk.get("net") != net:
@@ -1544,33 +1566,93 @@ def analyze_dc_bottleneck_tracks(
             if best_key is None or cand_key < best_key:
                 best_key = cand_key
                 best_trk = trk
+                best_edge_dist = d_edge
                 best_center_dist = d_center
 
-        if best_trk is None:
+        def _cu_thick_um_for(lid_opt: int | None) -> float:
+            if isinstance(copper_thick_m, (list, tuple)):
+                li = layer_id_to_idx.get(lid_opt, 0) if lid_opt is not None else 0
+                t_m = float(copper_thick_m[min(li, len(copper_thick_m) - 1)]) if copper_thick_m else 35e-6
+            else:
+                t_m = float(copper_thick_m)
+            return round(t_m * 1e6, 1)
+
+        if best_trk is None or best_edge_dist > float(max_track_dist_mm):
+            advisories.append(
+                {
+                    "advisory_kind": "pour_or_pad_neck",
+                    "net": net,
+                    "track_id": None,
+                    "layer": b_layer or (f"Layer_{b_lid}" if b_lid is not None else ""),
+                    "layer_id": b_lid,
+                    "bottleneck_mm": [round(bx, 3), round(by, 3)],
+                    "current_a": float(pn.get("current_a", 0.0)),
+                    "copper_thick_um": _cu_thick_um_for(b_lid),
+                    "j_peak_amm2": round(j_peak, 2),
+                    "j_limit_amm2": round(float(j_limit_amm2), 2),
+                    "current_width_mm": None,
+                    "recommended_width_mm": None,
+                    "width_scale_factor": 1.0,
+                    "estimated_j_after_amm2": round(j_peak, 2),
+                    "estimated_j_reduction_pct": 0.0,
+                    "estimated_local_joule_reduction_pct": 0.0,
+                    "distance_to_bottleneck_mm": round(best_edge_dist, 3) if math.isfinite(best_edge_dist) else None,
+                    "recommendation": (
+                        f"网络 {net}（{b_layer or b_lid}）在 ({bx:.2f}, {by:.2f}) mm 处载流密度达 {j_peak:.1f} A/mm²"
+                        f"（超过阈值 {float(j_limit_amm2):.1f} A/mm²），且 {float(max_track_dist_mm):.1f} mm 内无同层独立走线，"
+                        f"属于局部铺铜颈部或焊盘过渡瓶颈；建议加宽局部铺铜颈部、增大焊盘覆铜或就近并联同网过孔换层分流。"
+                    ),
+                }
+            )
             continue
 
         cur_w = float(best_trk["width_mm"])
-        rec_w = min(max(cur_w * (j_peak / float(j_limit_amm2)), cur_w), 6.0)
+        rec_w = max(cur_w, min(cur_w * (j_peak / float(j_limit_amm2)), 6.0))
+        trk_lid = int(best_trk.get("layer_id", 1))
+        cu_um = _cu_thick_um_for(trk_lid)
+
+        if rec_w <= cur_w + 1e-6:
+            advisories.append(
+                {
+                    "advisory_kind": "copper_thickness_or_parallel_layer",
+                    "net": net,
+                    "track_id": str(best_trk.get("id", "")),
+                    "layer": b_layer or f"Layer_{trk_lid}",
+                    "layer_id": trk_lid,
+                    "bottleneck_mm": [round(bx, 3), round(by, 3)],
+                    "current_a": float(pn.get("current_a", 0.0)),
+                    "copper_thick_um": cu_um,
+                    "j_peak_amm2": round(j_peak, 2),
+                    "j_limit_amm2": round(float(j_limit_amm2), 2),
+                    "current_width_mm": round(cur_w, 3),
+                    "recommended_width_mm": round(cur_w, 3),
+                    "width_scale_factor": 1.0,
+                    "estimated_j_after_amm2": round(j_peak, 2),
+                    "estimated_j_reduction_pct": 0.0,
+                    "estimated_local_joule_reduction_pct": 0.0,
+                    "distance_to_bottleneck_mm": round(best_center_dist, 3),
+                    "recommendation": (
+                        f"网络 {net}（{b_layer or trk_lid}，走线 {best_trk.get('id', '')}）线宽已达 {cur_w:.2f} mm"
+                        f"（载流密度 {j_peak:.1f} A/mm² > {float(j_limit_amm2):.1f} A/mm²），"
+                        f"建议优先升级 2oz 铜厚或在邻层并联同网走线+过孔阵列分流，而非继续单层加宽。"
+                    ),
+                }
+            )
+            continue
+
         scale = rec_w / cur_w
         est_j_after = j_peak / scale
         reduction_pct = (1.0 - 1.0 / scale) * 100.0
-
-        trk_lid = int(best_trk.get("layer_id", 1))
-        if isinstance(copper_thick_m, (list, tuple)):
-            li = layer_id_to_idx.get(trk_lid, 0)
-            t_cu_m = float(copper_thick_m[min(li, len(copper_thick_m) - 1)]) if copper_thick_m else 35e-6
-        else:
-            t_cu_m = float(copper_thick_m)
-
         advisories.append(
             {
+                "advisory_kind": "track",
                 "net": net,
                 "track_id": str(best_trk.get("id", "")),
                 "layer": b_layer or f"Layer_{trk_lid}",
                 "layer_id": trk_lid,
                 "bottleneck_mm": [round(bx, 3), round(by, 3)],
                 "current_a": float(pn.get("current_a", 0.0)),
-                "copper_thick_um": round(t_cu_m * 1e6, 1),
+                "copper_thick_um": cu_um,
                 "j_peak_amm2": round(j_peak, 2),
                 "j_limit_amm2": round(float(j_limit_amm2), 2),
                 "current_width_mm": round(cur_w, 3),
@@ -2224,6 +2306,8 @@ def run_transient_thermal_simulation(
         pulse_period_s=pulse_period_s,
         duty_cycle=duty_cycle,
         steady_t_top_max_c=steady.summary["thermal"]["T_top_max_c"],
+        nonlinear_convection=bool(cfg.get("nonlinear_convection", False)),
+        emissivity=float(cfg.get("emissivity", 0.85)),
     )
     return {
         "source_name": board_data.get("source_name", "unknown"),
