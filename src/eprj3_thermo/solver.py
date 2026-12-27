@@ -122,12 +122,23 @@ def _validate_sim_config(cfg: dict[str, Any]) -> None:
         raise ValueError(f"Invalid sim_config parameter 'z_mm': must be finite, got {z_val!r}")
 
     raw_eps = cfg.get("emissivity", 0.85)
+    if isinstance(raw_eps, bool):
+        raise ValueError(f"Invalid sim_config parameter 'emissivity': expected number in [0, 1], got {raw_eps!r}")
     try:
         eps_val = float(raw_eps)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Invalid sim_config parameter 'emissivity': expected number in [0, 1], got {raw_eps!r}") from exc
     if not math.isfinite(eps_val) or not (0.0 <= eps_val <= 1.0):
         raise ValueError(f"Invalid sim_config parameter 'emissivity': must be in [0, 1], got {eps_val!r}")
+
+    h_top_val = float(cfg["h_top"])
+    h_bot_val = float(cfg["h_bot"])
+    nl_enabled = bool(cfg.get("nonlinear_convection", False))
+    if h_top_val == 0.0 and h_bot_val == 0.0 and (not nl_enabled or eps_val == 0.0):
+        raise ValueError(
+            "Invalid thermal boundary condition: fully adiabatic board (h_top=0 and h_bot=0 without active radiation) "
+            "has no steady-state heat sink and produces a singular system."
+        )
 
     raw_nltol = cfg.get("nonlinear_tol_c", 0.1)
     try:
@@ -546,6 +557,7 @@ def solve_dc_ir_drop(
         "J_vol_amm2": j_vol_amm2,
         "joule_w": joule_w,
         "ir_drop_mv": abs(v_src_mean) * 1e3,
+        "signed_v_src_mv": v_src_mean * 1e3,
         "v_max_mv": float(np.nanmax(V_grid)) * 1e3,
         "v_min_mv": float(np.nanmin(V_grid)) * 1e3,
         "total_joule_w": float(joule_w.sum()),
@@ -910,8 +922,13 @@ def solve_thermal_2p5d(
         ).tocsr()
         return spsolve(A, rhs)
 
-    g_top_final: np.ndarray | float = h_top * dA
-    g_bot_final: np.ndarray | float = h_bot * dA
+    if nonlinear_convection and h_top == 0.0 and h_bot == 0.0 and emissivity > 0.0:
+        h_rad_seed = 4.0 * emissivity * SIGMA_SB * ((t_amb_c + 273.15) ** 3)
+        g_top_final: np.ndarray | float = h_rad_seed * dA
+        g_bot_final: np.ndarray | float = h_rad_seed * dA
+    else:
+        g_top_final = h_top * dA
+        g_bot_final = h_bot * dA
     T_vec = _solve_given_h(g_top_final, g_bot_final)
 
     nl_info: dict[str, Any] = {"enabled": False}
@@ -1010,6 +1027,30 @@ def solve_thermal_2p5d(
     }
 
 
+def _pwm_interval_avg_duty(t0: float, t1: float, period_s: float, duty_cycle: float) -> float:
+    """Exact analytical average ON-fraction of a periodic square wave [k*P, k*P + D*P) over [t0, t1]."""
+    dt = t1 - t0
+    if dt <= 0.0 or duty_cycle <= 0.0:
+        return 0.0
+    if duty_cycle >= 1.0:
+        return 1.0
+    on_dur = duty_cycle * period_s
+    k_start = int(math.floor(t0 / period_s))
+    k_end = int(math.floor(t1 / period_s))
+    on_time = 0.0
+    if k_end - k_start > 2:
+        on_time += (k_end - k_start - 1) * on_dur
+        check_ks: tuple[int, ...] = (k_start, k_end)
+    else:
+        check_ks = tuple(range(k_start, k_end + 1))
+    for k in check_ks:
+        seg_lo = max(t0, k * period_s)
+        seg_hi = min(t1, k * period_s + on_dur)
+        if seg_hi > seg_lo:
+            on_time += seg_hi - seg_lo
+    return max(0.0, min(1.0, on_time / dt))
+
+
 def solve_thermal_transient_2p5d(
     board_mask: np.ndarray,
     copper_mask: np.ndarray,
@@ -1037,6 +1078,7 @@ def solve_thermal_transient_2p5d(
     load_mode: str = "step",
     pulse_period_s: float = 10.0,
     duty_cycle: float = 0.5,
+    steady_t_top_max_c: float | None = None,
 ) -> dict[str, Any]:
     """Solve 2.5D transient thermal response via implicit Backward Euler with a single LU factorization.
 
@@ -1116,23 +1158,24 @@ def solve_thermal_transient_2p5d(
     scale_hist = [1.0 if mode == "step" else (1.0 if duty_cycle > 0.0 else 0.0)]
 
     for step in range(1, n_steps + 1):
+        t_prev = (step - 1) * float(dt_s)
         t_cur = step * float(dt_s)
         if mode == "step":
             scale = 1.0
         else:
-            phase = (t_cur - 1e-12) % float(pulse_period_s)
-            scale = 1.0 if phase <= float(duty_cycle) * float(pulse_period_s) else 0.0
+            scale = _pwm_interval_avg_duty(t_prev, t_cur, float(pulse_period_s), float(duty_cycle))
         rhs = c_over_dt * T_vec + scale * p_vec + b_amb
         T_vec = lu.solve(rhs)
         t_hist.append(round(t_cur, 4))
         t_top_max_hist.append(round(float(np.max(T_vec[top_ids])), 3))
         t_bot_max_hist.append(round(float(np.max(T_vec[bot_ids])), 3))
         t_top_mean_hist.append(round(float(np.mean(T_vec[top_ids])), 3))
-        scale_hist.append(scale)
+        scale_hist.append(round(scale, 12))
 
-    # Estimate 63.2% thermal time constant (tau) for step response
+    # Estimate 63.2% thermal time constant (tau) against true steady-state rise when provided
     tau_63_s: float | None = None
-    total_rise = t_top_max_hist[-1] - t_start
+    ref_steady = float(steady_t_top_max_c) if steady_t_top_max_c is not None else float(t_top_max_hist[-1])
+    total_rise = ref_steady - t_start
     if mode == "step" and total_rise > 1e-3:
         target_t = t_start + (1.0 - math.exp(-1.0)) * total_rise
         for i in range(1, len(t_top_max_hist)):
@@ -1452,30 +1495,36 @@ def run_coupled_simulation(
         extra_vias=extra_vias,
     )
 
-    # 1. Pre-resolve configured power nets (including optional auto-paired return_net for closed-loop B-field)
-    expanded_power_nets: list[dict[str, Any]] = []
-    for pn in cfg.get("power_nets", []):
-        expanded_power_nets.append({**pn, "is_return_path": bool(pn.get("is_return_path", False))})
-        if pn.get("return_net"):
-            expanded_power_nets.append(
-                {
-                    "net": str(pn["return_net"]),
-                    "current_a": -float(pn["current_a"]),
-                    "layer_id": pn.get("return_layer_id"),
-                    "source_pad": pn.get("return_source_pad"),
-                    "source_mm": pn.get("return_source_mm", pn.get("source_mm")),
-                    "source_region_mm": pn.get("return_source_region_mm", pn.get("source_region_mm")),
-                    "source_layer_id": pn.get("return_source_layer_id", pn.get("return_layer_id")),
-                    "sink_pad": pn.get("return_sink_pad"),
-                    "sink_mm": pn.get("return_sink_mm", pn.get("sink_mm")),
-                    "sink_region_mm": pn.get("return_sink_region_mm", pn.get("sink_region_mm")),
-                    "sink_layer_id": pn.get("return_sink_layer_id", pn.get("return_layer_id")),
-                    "is_return_path": True,
-                }
-            )
+    # 1. Pre-resolve configured power nets (including optional return_net with automatic centroid projection)
+    def _project_point_to_nearest_cell(
+        net_mask: np.ndarray,
+        target_xy: tuple[float, float],
+        spec_layer_id: int | None,
+    ) -> list[tuple[int, int, int]]:
+        tx, ty = target_xy
+        target_layers = (
+            [grid.layer_idx_map[int(spec_layer_id)]]
+            if spec_layer_id is not None and int(spec_layer_id) in grid.layer_idx_map
+            else list(range(grid.n_layers))
+        )
+        best: tuple[int, int, int] | None = None
+        best_d2 = math.inf
+        for li in target_layers:
+            ys_i, xs_i = np.nonzero(net_mask[li])
+            if len(ys_i) == 0:
+                continue
+            d2 = (grid.xs_mm[xs_i] - tx) ** 2 + (grid.ys_mm[ys_i] - ty) ** 2
+            k = int(np.argmin(d2))
+            if float(d2[k]) < best_d2:
+                best_d2 = float(d2[k])
+                best = (li, int(ys_i[k]), int(xs_i[k]))
+        return [best] if best is not None else []
 
-    resolved_power_nets: list[dict[str, Any]] = []
-    for pn in expanded_power_nets:
+    def _resolve_single_net_entry(
+        pn: dict[str, Any],
+        fallback_src_xy: tuple[float, float] | None = None,
+        fallback_snk_xy: tuple[float, float] | None = None,
+    ) -> dict[str, Any]:
         net_name = str(pn["net"])
         current_a = float(pn["current_a"])
         # For aluminum_mcpcb, electrical conduction is single-sided (Top layer only)
@@ -1505,8 +1554,13 @@ def run_coupled_simulation(
             pn.get("source_pad"),
             pn.get("source_mm"),
             pn.get("source_region_mm"),
-            pn.get("source_layer_id"),
+            pn.get("source_layer_id", pn.get("layer_id")),
         )
+        if not src_cells and fallback_src_xy is not None:
+            src_cells = _project_point_to_nearest_cell(
+                net_mask, fallback_src_xy, pn.get("source_layer_id", pn.get("layer_id"))
+            )
+
         snk_cells = _resolve_pad_or_region_cells(
             board_data,
             grid,
@@ -1515,8 +1569,13 @@ def run_coupled_simulation(
             pn.get("sink_pad"),
             pn.get("sink_mm"),
             pn.get("sink_region_mm"),
-            pn.get("sink_layer_id"),
+            pn.get("sink_layer_id", pn.get("layer_id")),
         )
+        if not snk_cells and fallback_snk_xy is not None:
+            snk_cells = _project_point_to_nearest_cell(
+                net_mask, fallback_snk_xy, pn.get("sink_layer_id", pn.get("layer_id"))
+            )
+
         conn_info: dict[str, Any] = {}
         if not src_cells or not snk_cells:
             src_cells, snk_cells, conn_info = _auto_select_source_sink(
@@ -1535,18 +1594,60 @@ def run_coupled_simulation(
                     f"Power net {net_name!r}: source and sink are electrically disconnected on {grid_mm} mm grid."
                 )
 
-        resolved_power_nets.append(
-            {
-                "net": net_name,
-                "current_a": current_a,
-                "is_return_path": bool(pn.get("is_return_path", False)),
-                "net_mask": net_mask,
-                "net_vias": net_vias,
-                "src_cells": src_cells,
-                "snk_cells": snk_cells,
-                "conn_info": conn_info,
+        return {
+            "net": net_name,
+            "current_a": current_a,
+            "is_return_path": bool(pn.get("is_return_path", False)),
+            "net_mask": net_mask,
+            "net_vias": net_vias,
+            "src_cells": src_cells,
+            "snk_cells": snk_cells,
+            "conn_info": conn_info,
+        }
+
+    resolved_power_nets: list[dict[str, Any]] = []
+    for pn in cfg.get("power_nets", []):
+        primary_item = _resolve_single_net_entry({**pn, "is_return_path": bool(pn.get("is_return_path", False))})
+        resolved_power_nets.append(primary_item)
+        if pn.get("return_net"):
+            # Project primary source/sink cell centroids onto the return net if return endpoints are not explicitly given
+            p_src = primary_item["src_cells"]
+            p_snk = primary_item["snk_cells"]
+            src_centroid = (
+                float(np.mean([grid.xs_mm[ix] for (_, _, ix) in p_src])),
+                float(np.mean([grid.ys_mm[iy] for (_, iy, _) in p_src])),
+            )
+            snk_centroid = (
+                float(np.mean([grid.xs_mm[ix] for (_, _, ix) in p_snk])),
+                float(np.mean([grid.ys_mm[iy] for (_, iy, _) in p_snk])),
+            )
+            has_explicit_ret_src = any(
+                pn.get(k) is not None for k in ("return_source_pad", "return_source_mm", "return_source_region_mm")
+            )
+            has_explicit_ret_snk = any(
+                pn.get(k) is not None for k in ("return_sink_pad", "return_sink_mm", "return_sink_region_mm")
+            )
+            ret_spec = {
+                "net": str(pn["return_net"]),
+                "current_a": -float(pn["current_a"]),
+                "layer_id": pn.get("return_layer_id"),
+                "source_pad": pn.get("return_source_pad"),
+                "source_mm": pn.get("return_source_mm") if has_explicit_ret_src else None,
+                "source_region_mm": pn.get("return_source_region_mm") if has_explicit_ret_src else None,
+                "source_layer_id": pn.get("return_source_layer_id", pn.get("return_layer_id")),
+                "sink_pad": pn.get("return_sink_pad"),
+                "sink_mm": pn.get("return_sink_mm") if has_explicit_ret_snk else None,
+                "sink_region_mm": pn.get("return_sink_region_mm") if has_explicit_ret_snk else None,
+                "sink_layer_id": pn.get("return_sink_layer_id", pn.get("return_layer_id")),
+                "is_return_path": True,
             }
-        )
+            resolved_power_nets.append(
+                _resolve_single_net_entry(
+                    ret_spec,
+                    fallback_src_xy=None if has_explicit_ret_src else src_centroid,
+                    fallback_snk_xy=None if has_explicit_ret_snk else snk_centroid,
+                )
+            )
 
     def _solve_all_power_nets(sigma_grid: np.ndarray | None) -> tuple[
         np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, list[dict[str, Any]]
@@ -1584,6 +1685,7 @@ def run_coupled_simulation(
                     "current_a": item["current_a"],
                     "is_return_path": item["is_return_path"],
                     "ir_drop_mv": round(ir["ir_drop_mv"], 3),
+                    "signed_v_src_mv": round(ir["signed_v_src_mv"], 3),
                     "joule_power_mw": round(ir["total_joule_w"] * 1e3, 3),
                     "expected_iv_mw": round(ir["expected_iv_w"] * 1e3, 3),
                     "j_peak_amm2": round(ir["j_peak_amm2"], 2),
@@ -1998,6 +2100,7 @@ def run_transient_thermal_simulation(
         load_mode=load_mode,
         pulse_period_s=pulse_period_s,
         duty_cycle=duty_cycle,
+        steady_t_top_max_c=steady.summary["thermal"]["T_top_max_c"],
     )
     return {
         "source_name": board_data.get("source_name", "unknown"),
