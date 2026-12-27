@@ -844,7 +844,7 @@ def parse_board_physics(input_path: Path | str) -> dict[str, Any]:
         if lid not in copper_layer_set:
             continue
         net = pv.get("netName", "")
-        pr = live_poured.get(json.dumps(["POURED", pid], separators=(",", ":")))
+        pr = live_poured.get(json.dumps(["POURED", pid], separators=(",", ":"), allow_nan=False))
         if pr and pr.get("pourFill"):
             poured_matched += 1
             for pf in pr["pourFill"]:

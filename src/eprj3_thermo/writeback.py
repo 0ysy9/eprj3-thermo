@@ -13,6 +13,7 @@ Key guarantees:
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -156,6 +157,16 @@ def _prepare_isolated_copy_dir(
             else:
                 out_dir.rmdir()
                 shutil.copytree(src_dir, out_dir)
+        else:
+            if not any(out_dir.iterdir()):
+                out_dir.rmdir()
+                shutil.copytree(src_dir, out_dir)
+            elif not has_any_managed_manifest:
+                raise ValueError(
+                    "Refusing to modify non-empty unmanaged directory with allow_existing_copy=True "
+                    f"(missing managed manifest {_ALL_MANAGED_MANIFESTS}). "
+                    "Provide a new/empty output_dir or an existing managed copy."
+                )
     return out_dir, manifest_path
 
 
@@ -397,7 +408,7 @@ def writeback_thermal_vias(
                 "--code",
                 _WRITE_JS,
                 "--args",
-                json.dumps({"deleteIds": previous_ids, "vias": cli_vias}),
+                json.dumps({"deleteIds": previous_ids, "vias": cli_vias}, allow_nan=False),
             ],
             timeout=120,
         )
@@ -430,7 +441,10 @@ def writeback_thermal_vias(
             "eco_round": eco_round,
             "vias": created_vias,
         }
-        manifest_path.write_text(json.dumps(manifest_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        manifest_path.write_text(
+            json.dumps(manifest_data, indent=2, ensure_ascii=False, allow_nan=False),
+            encoding="utf-8",
+        )
 
         reopen_stats: dict[str, Any] | None = None
         if verify_reopen:
@@ -447,7 +461,7 @@ def writeback_thermal_vias(
                     "--code",
                     _VERIFY_JS,
                     "--args",
-                    json.dumps({"expectedIds": sorted(expected_ids)}),
+                    json.dumps({"expectedIds": sorted(expected_ids)}, allow_nan=False),
                 ],
                 timeout=120,
             )
@@ -530,7 +544,7 @@ def writeback_trace_widening(
         if not tid or tid in seen_ids:
             continue
         target_w_mm = float(pt.get("target_width_mm") or 0.0)
-        if target_w_mm <= 0.0:
+        if not math.isfinite(target_w_mm) or target_w_mm <= 0.0:
             raise ValueError(f"Invalid target_width_mm for track {tid!r}: {target_w_mm!r}")
         seen_ids.add(tid)
         cli_tracks.append(
@@ -541,18 +555,48 @@ def writeback_trace_widening(
                 "current_width_mm": float(pt.get("current_width_mm") or target_w_mm),
                 "target_width_mm": target_w_mm,
                 "targetWidthMil": round(target_w_mm * MM_TO_MIL, 3),
+                "action": "widen",
             }
         )
 
-    if not cli_tracks:
+    # ECO rollback: restore any previously widened track that was removed from the current plan
+    stale_ids = sorted(set(prev_by_id) - seen_ids)
+    stale_set = set(stale_ids)
+    restore_tracks: list[dict[str, Any]] = []
+    for stale_id in stale_ids:
+        prev_rec = prev_by_id[stale_id]
+        orig_w_mm = float(prev_rec.get("original_width_mm") or 0.0)
+        if not math.isfinite(orig_w_mm) or orig_w_mm <= 0.0:
+            raise ValueError(
+                f"Invalid original_width_mm in {TRACK_MANIFEST_FILENAME} for stale track {stale_id!r}: {orig_w_mm!r}"
+            )
+        restore_tracks.append(
+            {
+                "id": stale_id,
+                "net": str(prev_rec.get("net") or ""),
+                "layer": str(prev_rec.get("layer") or ""),
+                "current_width_mm": float(
+                    prev_rec.get("after_width_mm") or prev_rec.get("target_width_mm") or orig_w_mm
+                ),
+                "target_width_mm": orig_w_mm,
+                "targetWidthMil": round(orig_w_mm * MM_TO_MIL, 3),
+                "action": "restore",
+            }
+        )
+
+    all_cli_ops = cli_tracks + restore_tracks
+    if not all_cli_ops:
         return {
             "status": "skipped_empty",
             "project_name": eprj3_file.name,
             "modified_count": 0,
+            "restored_count": 0,
             "disk_verified_count": 0,
             "residual_active_sessions": 0,
             "manifest_file": TRACK_MANIFEST_FILENAME,
             "eco_round": int(previous_manifest.get("eco_round", 0)),
+            "tracks": [],
+            "restored_tracks": [],
         }
 
     session_id: str | None = None
@@ -573,7 +617,7 @@ def writeback_trace_widening(
                 "--code",
                 _WIDEN_TRACKS_JS,
                 "--args",
-                json.dumps({"tracks": cli_tracks}),
+                json.dumps({"tracks": all_cli_ops}, allow_nan=False),
             ],
             timeout=120,
         )
@@ -582,8 +626,8 @@ def writeback_trace_widening(
         mv = res_mod["value"]
         modified_list = mv.get("modified", [])
 
-        # Verify disk flush onto .epcb2
-        target_mil_map = {t["id"]: t["targetWidthMil"] for t in cli_tracks}
+        # Verify disk flush onto .epcb2 for BOTH widened and restored tracks
+        target_mil_map = {t["id"]: t["targetWidthMil"] for t in all_cli_ops}
         disk_verified = 0
         for _ in range(15):
             live_lines = _read_live_lines_on_disk(epcb2_file)
@@ -624,6 +668,19 @@ def writeback_trace_widening(
                     "after_width_mm": round(float(m_rec.get("afterWidthMil", t["targetWidthMil"])) * MIL_TO_MM, 4),
                 }
             )
+        restored_summary: list[dict[str, Any]] = []
+        for rt in restore_tracks:
+            tid = rt["id"]
+            m_rec = mod_by_id.get(tid, {})
+            restored_summary.append(
+                {
+                    "track_id": tid,
+                    "net": str(m_rec.get("net", rt["net"])),
+                    "layer": rt["layer"],
+                    "restored_width_mm": round(rt["target_width_mm"], 4),
+                    "after_width_mm": round(float(m_rec.get("afterWidthMil", rt["targetWidthMil"])) * MIL_TO_MM, 4),
+                }
+            )
         manifest_data = {
             "schema_version": "1.0.0",
             "tool": "eprj3-thermo",
@@ -631,22 +688,31 @@ def writeback_trace_widening(
             "eco_round": eco_round,
             "tracks": manifest_tracks,
         }
-        manifest_path.write_text(json.dumps(manifest_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        manifest_path.write_text(
+            json.dumps(manifest_data, indent=2, ensure_ascii=False, allow_nan=False),
+            encoding="utf-8",
+        )
 
         slist = _run_cli(cli_bin, ["session", "list"])
         active_sessions = [s for s in slist.get("value", []) if s.get("status") != "closed"]
 
+        widened_count = sum(1 for m in modified_list if str(m.get("id")) in seen_ids)
+        restored_count = sum(1 for m in modified_list if str(m.get("id")) in stale_set)
+        status = "written" if cli_tracks else "restored_empty"
+
         return {
-            "status": "written",
+            "status": status,
             "project_name": eprj3_file.name,
             "cli_mode": cli_mode,
             "eco_round": eco_round,
-            "modified_count": len(modified_list),
+            "modified_count": widened_count,
+            "restored_count": restored_count,
             "disk_verified_count": disk_verified,
             "saved": bool(mv.get("saved")),
             "residual_active_sessions": len(active_sessions),
             "manifest_file": TRACK_MANIFEST_FILENAME,
             "tracks": manifest_tracks,
+            "restored_tracks": restored_summary,
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
     finally:

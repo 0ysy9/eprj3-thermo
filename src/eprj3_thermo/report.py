@@ -37,6 +37,19 @@ def _sanitize_json_numbers(obj: Any) -> Any:
     return obj
 
 
+sanitize_json_numbers = _sanitize_json_numbers
+
+
+def dumps_strict_json(obj: Any, *, indent: int | None = 2) -> str:
+    """Serialize any Python/NumPy structure into strict RFC 8259 JSON (allow_nan=False)."""
+    return json.dumps(
+        _sanitize_json_numbers(obj),
+        indent=indent,
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
 def _encode_grid_2d(arr: np.ndarray, decimals: int = 2) -> list[list[float | None]]:
     """Convert 2D numpy float array into compact JSON-safe list (NaN -> None)."""
     out: list[list[float | None]] = []

@@ -23,6 +23,7 @@ from eprj3_thermo.optimizer import (
 from eprj3_thermo.optimizer import run_design_sweep as _run_design_sweep
 from eprj3_thermo.parser import load_board_physics
 from eprj3_thermo.report import (
+    dumps_strict_json,
     generate_html_report,
     generate_markdown_report,
     generate_sweep_html_report,
@@ -99,7 +100,7 @@ def create_mcp_server() -> Any:
         if output_json:
             out = Path(output_json)
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(bp, indent=2, ensure_ascii=False), encoding="utf-8")
+            out.write_text(dumps_strict_json(bp), encoding="utf-8")
         return {
             "schema_version": bp.get("schema_version"),
             "source_name": bp.get("source_name"),
@@ -148,9 +149,7 @@ def create_mcp_server() -> Any:
         if output_dir:
             out = Path(output_dir)
             out.mkdir(parents=True, exist_ok=True)
-            (out / "summary.json").write_text(
-                json.dumps(res.summary, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
+            (out / "summary.json").write_text(dumps_strict_json(res.summary), encoding="utf-8")
             generate_html_report(bp, res, output_path=out / "thermal_emi_report.html")
             (out / "report.md").write_text(generate_markdown_report(res), encoding="utf-8")
             artifacts = ["summary.json", "thermal_emi_report.html", "report.md"]
@@ -332,9 +331,7 @@ def create_mcp_server() -> Any:
         if output_dir:
             out = Path(output_dir)
             out.mkdir(parents=True, exist_ok=True)
-            (out / "sweep_summary.json").write_text(
-                json.dumps(sweep_res, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
+            (out / "sweep_summary.json").write_text(dumps_strict_json(sweep_res), encoding="utf-8")
             (out / "sweep_report.md").write_text(generate_sweep_markdown(sweep_res), encoding="utf-8")
             generate_sweep_html_report(sweep_res, output_path=out / "sweep_report.html")
             artifacts = ["sweep_summary.json", "sweep_report.md", "sweep_report.html"]
@@ -380,9 +377,7 @@ def create_mcp_server() -> Any:
         if output_dir:
             out = Path(output_dir)
             out.mkdir(parents=True, exist_ok=True)
-            (out / "transient_summary.json").write_text(
-                json.dumps(tr_res, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
+            (out / "transient_summary.json").write_text(dumps_strict_json(tr_res), encoding="utf-8")
             generate_transient_html_report(tr_res, output_path=out / "transient_report.html")
             artifacts = ["transient_summary.json", "transient_report.html"]
         return {**tr_res, "artifacts": artifacts}

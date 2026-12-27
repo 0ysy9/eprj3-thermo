@@ -27,6 +27,7 @@ from eprj3_thermo.optimizer import (
 )
 from eprj3_thermo.parser import load_board_physics
 from eprj3_thermo.report import (
+    dumps_strict_json,
     generate_html_report,
     generate_markdown_report,
     generate_sweep_html_report,
@@ -75,14 +76,14 @@ def _cmd_parse(args: argparse.Namespace) -> int:
     if args.output:
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(bp, indent=2, ensure_ascii=False), encoding="utf-8")
+        out.write_text(dumps_strict_json(bp), encoding="utf-8")
     summary = {
         "source_name": bp["source_name"],
         "bbox_mm": bp["board"]["bbox_mm"],
         "copper_layers": [c["name"] for c in bp["copper_layers"]],
         "parse_stats": bp["parse_stats"],
     }
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    print(dumps_strict_json(summary))
     return 0
 
 
@@ -93,12 +94,10 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     if args.out_dir:
         out = Path(args.out_dir)
         out.mkdir(parents=True, exist_ok=True)
-        (out / "summary.json").write_text(
-            json.dumps(res.summary, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        (out / "summary.json").write_text(dumps_strict_json(res.summary), encoding="utf-8")
         generate_html_report(bp, res, output_path=out / "thermal_emi_report.html")
         (out / "report.md").write_text(generate_markdown_report(res), encoding="utf-8")
-    print(json.dumps(res.summary, indent=2, ensure_ascii=False))
+    print(dumps_strict_json(res.summary))
     return 0
 
 
@@ -123,8 +122,8 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
     if args.output:
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
+        out.write_text(dumps_strict_json(payload), encoding="utf-8")
+    print(dumps_strict_json(payload))
     return 0
 
 
@@ -139,7 +138,7 @@ def _cmd_writeback(args: argparse.Namespace) -> int:
         verify_reopen=not args.no_verify_reopen,
         allow_existing_copy=args.allow_existing_copy,
     )
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    print(dumps_strict_json(res))
     return 0
 
 
@@ -197,20 +196,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "board_physics.json").write_text(
-        json.dumps(bp, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    (out_dir / "board_physics.json").write_text(dumps_strict_json(bp), encoding="utf-8")
     (out_dir / "summary.json").write_text(
-        json.dumps(
+        dumps_strict_json(
             {
                 "before": before.summary,
                 "after": after.summary,
                 "plan": plan,
                 "comparison": comparison,
                 "writeback": wb_result,
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         ),
         encoding="utf-8",
     )
@@ -228,7 +223,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
 
     print(
-        json.dumps(
+        dumps_strict_json(
             {
                 "source": bp["source_name"],
                 "substrate": cfg["substrate"],
@@ -237,9 +232,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 "planned_vias": plan["planned_count"],
                 "writeback": wb_result,
                 "artifacts": ["board_physics.json", "summary.json", "thermal_emi_report.html", "report.md"],
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     )
     return 0
@@ -265,14 +258,12 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     if args.out_dir:
         out = Path(args.out_dir)
         out.mkdir(parents=True, exist_ok=True)
-        (out / "sweep_summary.json").write_text(
-            json.dumps(sweep_res, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        (out / "sweep_summary.json").write_text(dumps_strict_json(sweep_res), encoding="utf-8")
         (out / "sweep_report.md").write_text(md, encoding="utf-8")
         generate_sweep_html_report(sweep_res, output_path=out / "sweep_report.html")
         artifacts = ["sweep_summary.json", "sweep_report.md", "sweep_report.html"]
     payload = {**sweep_res, "artifacts": artifacts}
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    print(dumps_strict_json(payload))
     return 0
 
 
@@ -293,17 +284,15 @@ def _cmd_transient(args: argparse.Namespace) -> int:
         out = Path(args.output)
         if out.suffix.lower() == ".json":
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(tr_res, indent=2, ensure_ascii=False), encoding="utf-8")
+            out.write_text(dumps_strict_json(tr_res), encoding="utf-8")
             artifacts = [out.name]
         else:
             out.mkdir(parents=True, exist_ok=True)
-            (out / "transient_summary.json").write_text(
-                json.dumps(tr_res, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
+            (out / "transient_summary.json").write_text(dumps_strict_json(tr_res), encoding="utf-8")
             generate_transient_html_report(tr_res, output_path=out / "transient_report.html")
             artifacts = ["transient_summary.json", "transient_report.html"]
     payload = {**tr_res, "artifacts": artifacts} if artifacts else tr_res
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    print(dumps_strict_json(payload))
     return 0
 
 

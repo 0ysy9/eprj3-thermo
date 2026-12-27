@@ -43,6 +43,68 @@ def _point_to_segment_dist_mm(
     return math.hypot(px - (x0 + t * vx), py - (y0 + t * vy))
 
 
+def _orient2d(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _on_segment(ax: float, ay: float, bx: float, by: float, px: float, py: float) -> bool:
+    return (
+        min(ax, bx) - 1e-12 <= px <= max(ax, bx) + 1e-12
+        and min(ay, by) - 1e-12 <= py <= max(ay, by) + 1e-12
+    )
+
+
+def _segments_intersect(
+    ax0: float,
+    ay0: float,
+    ax1: float,
+    ay1: float,
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+) -> bool:
+    o1 = _orient2d(ax0, ay0, ax1, ay1, bx0, by0)
+    o2 = _orient2d(ax0, ay0, ax1, ay1, bx1, by1)
+    o3 = _orient2d(bx0, by0, bx1, by1, ax0, ay0)
+    o4 = _orient2d(bx0, by0, bx1, by1, ax1, ay1)
+    if ((o1 > 0.0 and o2 < 0.0) or (o1 < 0.0 and o2 > 0.0)) and (
+        (o3 > 0.0 and o4 < 0.0) or (o3 < 0.0 and o4 > 0.0)
+    ):
+        return True
+    eps = 1e-12
+    if abs(o1) <= eps and _on_segment(ax0, ay0, ax1, ay1, bx0, by0):
+        return True
+    if abs(o2) <= eps and _on_segment(ax0, ay0, ax1, ay1, bx1, by1):
+        return True
+    if abs(o3) <= eps and _on_segment(bx0, by0, bx1, by1, ax0, ay0):
+        return True
+    if abs(o4) <= eps and _on_segment(bx0, by0, bx1, by1, ax1, ay1):
+        return True
+    return False
+
+
+def _segment_to_segment_dist_mm(
+    ax0: float,
+    ay0: float,
+    ax1: float,
+    ay1: float,
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+) -> float:
+    """Exact 2D Euclidean distance between two closed line segments."""
+    if _segments_intersect(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1):
+        return 0.0
+    return min(
+        _point_to_segment_dist_mm(ax0, ay0, bx0, by0, bx1, by1),
+        _point_to_segment_dist_mm(ax1, ay1, bx0, by0, bx1, by1),
+        _point_to_segment_dist_mm(bx0, by0, ax0, ay0, ax1, ay1),
+        _point_to_segment_dist_mm(bx1, by1, ax0, ay0, ax1, ay1),
+    )
+
+
 def _polygon_rings_clearance_ok(
     vx: float,
     vy: float,
@@ -888,19 +950,27 @@ def _same_layer_track_clearance_dist_mm(
     board_data: dict[str, Any],
     clearance_mm: float,
     board_edge_margin_mm: float,
+    working_widths: dict[str, float] | None = None,
 ) -> float:
     """Compute effective minimum distance from centerline point (px, py) to same-layer foreign obstacles & edges.
 
     Board/cutout edges are normalized to `d_edge - board_edge_margin_mm + clearance_mm` so that
     `2.0 * (min_obstacle_dist - clearance_mm)` simultaneously enforces both `clearance_mm` and `board_edge_margin_mm`.
+    When `working_widths` is supplied, foreign-net tracks already widened in the same batch use their updated widths.
     """
     min_d = math.inf
 
-    # 1. Same-layer foreign-net tracks
+    # 1. Same-layer foreign-net tracks (using updated batch working widths when present)
     for trk in board_data.get("tracks", []):
         if trk.get("net") == target_net or int(trk.get("layer_id", -1)) != layer_id:
             continue
-        hw = 0.5 * float(trk.get("width_mm", 0.0))
+        trk_id = str(trk.get("id") or "")
+        eff_w = (
+            float(working_widths[trk_id])
+            if working_widths and trk_id in working_widths
+            else float(trk.get("width_mm", 0.0))
+        )
+        hw = 0.5 * eff_w
         pts = trk.get("points_mm") or []
         for k in range(len(pts) - 1):
             d = max(0.0, _point_to_segment_dist_mm(px, py, pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1]) - hw)
@@ -990,6 +1060,73 @@ def _same_layer_track_clearance_dist_mm(
     return min_d
 
 
+def _same_layer_segment_analytical_clearance_mm(
+    ax0: float,
+    ay0: float,
+    ax1: float,
+    ay1: float,
+    layer_id: int,
+    target_net: str,
+    board_data: dict[str, Any],
+    working_widths: dict[str, float] | None = None,
+) -> float:
+    """Exact analytical segment-to-circle / segment-to-capsule / segment-to-segment clearance
+    against foreign-net vias, NPTH holes, and same-layer foreign-net tracks (eliminates sampling blind spots)."""
+    min_d = math.inf
+
+    # Analytical segment-to-circle distance against foreign-net vias spanning this layer
+    for via in board_data.get("vias", []):
+        if via.get("net") == target_net:
+            continue
+        v_layers = via.get("layers") or []
+        if v_layers and layer_id not in v_layers:
+            continue
+        vr = 0.5 * float(via.get("via_diameter_mm", 0.6))
+        vx, vy = float(via["center_mm"][0]), float(via["center_mm"][1])
+        d = max(0.0, _point_to_segment_dist_mm(vx, vy, ax0, ay0, ax1, ay1) - vr)
+        if d < min_d:
+            min_d = d
+
+    # Analytical segment-to-capsule distance against NPTH round/slotted holes
+    for hole in board_data.get("npth_holes", []):
+        hx0, hy0, hx1, hy1, hr = hole_capsule_mm(hole)
+        d = max(0.0, _segment_to_segment_dist_mm(ax0, ay0, ax1, ay1, hx0, hy0, hx1, hy1) - hr)
+        if d < min_d:
+            min_d = d
+
+    # Analytical segment-to-segment distance against same-layer foreign tracks (using batch working widths)
+    for trk in board_data.get("tracks", []):
+        if trk.get("net") == target_net or int(trk.get("layer_id", -1)) != layer_id:
+            continue
+        trk_id = str(trk.get("id") or "")
+        eff_w = (
+            float(working_widths[trk_id])
+            if working_widths and trk_id in working_widths
+            else float(trk.get("width_mm", 0.0))
+        )
+        hw = 0.5 * eff_w
+        pts = trk.get("points_mm") or []
+        for k in range(len(pts) - 1):
+            d = max(
+                0.0,
+                _segment_to_segment_dist_mm(
+                    ax0,
+                    ay0,
+                    ax1,
+                    ay1,
+                    float(pts[k][0]),
+                    float(pts[k][1]),
+                    float(pts[k + 1][0]),
+                    float(pts[k + 1][1]),
+                )
+                - hw,
+            )
+            if d < min_d:
+                min_d = d
+
+    return min_d
+
+
 def plan_trace_widening(
     board_data: dict[str, Any],
     sim_result: CoupledSimulationResult,
@@ -1012,6 +1149,7 @@ def plan_trace_widening(
     planned_tracks: list[dict[str, Any]] = []
     skipped_tracks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    working_widths: dict[str, float] = {}
 
     for adv in advisories:
         if adv.get("advisory_kind") != "track":
@@ -1029,19 +1167,55 @@ def plan_trace_widening(
         if cur_w <= 0.0 or len(pts) < 2:
             continue
 
-        # Sample along every polyline segment of the target track (step <= 0.25 mm)
+        # Only straight LINE primitives are currently supported for pcb_PrimitiveLine.modify() ECO writeback
+        trk_kind = str(trk.get("kind") or "LINE").upper()
+        if trk_kind != "LINE":
+            skipped_tracks.append(
+                {
+                    "track_id": tid,
+                    "net": net,
+                    "layer": str(adv.get("layer") or f"Layer_{lid}"),
+                    "layer_id": lid,
+                    "kind": trk_kind,
+                    "current_width_mm": round(cur_w, 3),
+                    "recommended_width_mm": round(rec_w, 3),
+                    "safe_max_width_mm": None,
+                    "min_obstacle_dist_mm": None,
+                    "target_width_mm": round(cur_w, 3),
+                    "status": "skipped_unsupported_kind",
+                    "message": (
+                        f"走线 {tid}（{net}）图元类型为 {trk_kind}，当前仅支持直线 LINE 图元写回，已安全跳过。"
+                    ),
+                }
+            )
+            continue
+
+        # Sample along every polyline segment (step <= 0.10 mm) AND verify exact analytical distances
+        # against foreign vias, NPTH capsules, and same-layer foreign tracks (using batch working_widths)
         min_obs_dist = math.inf
         for k in range(len(pts) - 1):
             x0, y0 = float(pts[k][0]), float(pts[k][1])
             x1, y1 = float(pts[k + 1][0]), float(pts[k + 1][1])
+            d_exact = _same_layer_segment_analytical_clearance_mm(
+                x0, y0, x1, y1, lid, net, board_data, working_widths=working_widths
+            )
+            if d_exact < min_obs_dist:
+                min_obs_dist = d_exact
             seg_len = math.hypot(x1 - x0, y1 - y0)
-            n_st = max(2, int(math.ceil(seg_len / 0.25)))
+            n_st = max(2, int(math.ceil(seg_len / 0.10)))
             for s in range(n_st + 1):
                 frac = s / n_st
                 sx = x0 + frac * (x1 - x0)
                 sy = y0 + frac * (y1 - y0)
                 d = _same_layer_track_clearance_dist_mm(
-                    sx, sy, lid, net, board_data, float(clearance_mm), float(board_edge_margin_mm)
+                    sx,
+                    sy,
+                    lid,
+                    net,
+                    board_data,
+                    float(clearance_mm),
+                    float(board_edge_margin_mm),
+                    working_widths=working_widths,
                 )
                 if d < min_obs_dist:
                     min_obs_dist = d
@@ -1057,6 +1231,7 @@ def plan_trace_widening(
             "net": net,
             "layer": str(adv.get("layer") or f"Layer_{lid}"),
             "layer_id": lid,
+            "kind": trk_kind,
             "current_width_mm": round(cur_w, 3),
             "recommended_width_mm": round(rec_w, 3),
             "safe_max_width_mm": round(safe_max_w, 3),
@@ -1070,20 +1245,23 @@ def plan_trace_widening(
             )
             skipped_tracks.append(entry)
         else:
-            entry["target_width_mm"] = round(target_w, 3)
+            target_w_rounded = round(target_w, 3)
+            entry["target_width_mm"] = target_w_rounded
             entry["status"] = "planned"
             entry["message"] = (
-                f"走线 {tid}（{net}，{entry['layer']}）规划由 {cur_w:.2f} mm 加宽至 {target_w:.2f} mm"
+                f"走线 {tid}（{net}，{entry['layer']}）规划由 {cur_w:.2f} mm 加宽至 {target_w_rounded:.2f} mm"
                 f"（安全上限 {safe_max_w:.2f} mm，满足 {clearance_mm:.2f} mm 同层异网间距）。"
             )
             planned_tracks.append(entry)
+            working_widths[tid] = target_w_rounded
 
     if planned_tracks:
         status = "planned"
-        msg = f"共规划 {len(planned_tracks)} 条安全避障加宽走线（跳过受限 {len(skipped_tracks)} 条）。"
+        msg = f"共规划 {len(planned_tracks)} 条安全避障加宽走线（跳过受限/非 LINE 图元 {len(skipped_tracks)} 条）。"
     elif skipped_tracks:
-        status = "skipped_clearance"
-        msg = f"候选瓶颈走线（{len(skipped_tracks)} 条）均受同层异网或板边间距限制，已安全跳过。"
+        has_clearance_skip = any(s.get("status") == "skipped_clearance" for s in skipped_tracks)
+        status = "skipped_clearance" if has_clearance_skip else "skipped_unsupported_kind"
+        msg = f"候选瓶颈走线（{len(skipped_tracks)} 条）受安全间距或图元类型限制，已安全跳过。"
     else:
         status = "no_bottlenecks"
         msg = "未发现需要单层加宽的超载流瓶颈走线。"
