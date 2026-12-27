@@ -202,9 +202,17 @@ def test_mcp_stdio_live_handshake_and_tool_calls(tmp_path: Path) -> None:
             "solve_electro_thermal_emi",
             "plan_and_writeback_vias",
             "get_default_sim_config",
+            "run_design_sweep",
+            "run_transient_thermal",
         }
         solve_props = tools_by_name["solve_electro_thermal_emi"]["inputSchema"]["properties"]
-        assert {"temp_dependent_cu", "cu_alpha_per_k"}.issubset(solve_props.keys())
+        assert {
+            "temp_dependent_cu",
+            "cu_alpha_per_k",
+            "nonlinear_convection",
+            "emissivity",
+            "auto_heat",
+        }.issubset(solve_props.keys())
         wb_props = tools_by_name["plan_and_writeback_vias"]["inputSchema"]["properties"]
         assert {
             "hole_diameter_mm",

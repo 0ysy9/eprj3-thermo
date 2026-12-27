@@ -26,7 +26,11 @@ from eprj3_thermo.optimizer import (
     run_design_sweep,
 )
 from eprj3_thermo.parser import load_board_physics
-from eprj3_thermo.report import generate_html_report, generate_markdown_report
+from eprj3_thermo.report import (
+    generate_html_report,
+    generate_markdown_report,
+    generate_transient_html_report,
+)
 from eprj3_thermo.solver import (
     infer_default_heat_sources,
     merge_sim_config,
@@ -282,11 +286,22 @@ def _cmd_transient(args: argparse.Namespace) -> int:
         pulse_period_s=args.period_s,
         duty_cycle=args.duty,
     )
+    artifacts: list[str] = []
     if args.output:
         out = Path(args.output)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(tr_res, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(json.dumps(tr_res, indent=2, ensure_ascii=False))
+        if out.suffix.lower() == ".json":
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(tr_res, indent=2, ensure_ascii=False), encoding="utf-8")
+            artifacts = [out.name]
+        else:
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "transient_summary.json").write_text(
+                json.dumps(tr_res, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            generate_transient_html_report(tr_res, output_path=out / "transient_report.html")
+            artifacts = ["transient_summary.json", "transient_report.html"]
+    payload = {**tr_res, "artifacts": artifacts} if artifacts else tr_res
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -415,7 +430,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--load-mode", choices=["step", "pulse"], default="step", help="Power waveform mode")
     p_tr.add_argument("--period-s", type=float, default=10.0, help="Pulse period (s) when --load-mode pulse")
     p_tr.add_argument("--duty", type=float, default=0.5, help="Pulse duty cycle in (0, 1] when --load-mode pulse")
-    p_tr.add_argument("-o", "--output", default=None, help="Optional output JSON path for transient curves")
+    p_tr.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Optional output directory (writes transient_summary.json & transient_report.html) or .json file path",
+    )
     p_tr.set_defaults(func=_cmd_transient)
 
     p_mcp = sub.add_parser("mcp", help="Start lightweight stdio MCP server")

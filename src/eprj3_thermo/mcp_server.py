@@ -1,10 +1,12 @@
 """Lightweight stdio MCP Server for eprj3-thermo (compatible with mcp 1.x and 2.x).
 
-Exposes 4 deterministic tools:
+Exposes 6 deterministic tools:
   1. parse_board_physics
   2. solve_electro_thermal_emi
   3. plan_and_writeback_vias
   4. get_default_sim_config
+  5. run_design_sweep
+  6. run_transient_thermal
 """
 
 from __future__ import annotations
@@ -13,11 +15,24 @@ import json
 from pathlib import Path
 from typing import Any
 
-from eprj3_thermo.optimizer import evaluate_before_after, plan_thermal_vias
+from eprj3_thermo.optimizer import (
+    evaluate_before_after,
+    generate_sweep_markdown,
+    plan_thermal_vias,
+)
+from eprj3_thermo.optimizer import run_design_sweep as _run_design_sweep
 from eprj3_thermo.parser import load_board_physics
-from eprj3_thermo.report import generate_html_report, generate_markdown_report
+from eprj3_thermo.report import (
+    generate_html_report,
+    generate_markdown_report,
+    generate_transient_html_report,
+)
 from eprj3_thermo.solver import get_default_sim_config as _default_sim_config
-from eprj3_thermo.solver import run_coupled_simulation
+from eprj3_thermo.solver import (
+    infer_default_heat_sources,
+    run_coupled_simulation,
+    run_transient_thermal_simulation,
+)
 from eprj3_thermo.writeback import MANIFEST_FILENAME, writeback_thermal_vias
 
 try:
@@ -30,12 +45,24 @@ except ImportError:
 
 def _apply_coupling_overrides(
     sim_config: dict[str, Any] | None,
-    temp_dependent_cu: bool,
-    cu_alpha_per_k: float,
+    temp_dependent_cu: bool = False,
+    cu_alpha_per_k: float = 0.00393,
+    nonlinear_convection: bool = False,
+    emissivity: float = 0.85,
+    auto_heat: bool = False,
+    board_data: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Merge optional MCP bidirectional electro-thermal coupling kwargs onto sim_config."""
+    """Merge optional MCP physics & heuristic overrides onto sim_config without clobbering explicit user keys."""
     alpha_customized = abs(float(cu_alpha_per_k) - 0.00393) >= 1e-12
-    if sim_config is None and not temp_dependent_cu and not alpha_customized:
+    eps_customized = abs(float(emissivity) - 0.85) >= 1e-12
+    if (
+        sim_config is None
+        and not temp_dependent_cu
+        and not alpha_customized
+        and not nonlinear_convection
+        and not eps_customized
+        and not auto_heat
+    ):
         return None
     merged = dict(sim_config) if sim_config else {}
     if temp_dependent_cu:
@@ -44,6 +71,14 @@ def _apply_coupling_overrides(
         merged["temp_dependent_cu"] = False
     if alpha_customized or "cu_alpha_per_k" not in merged:
         merged["cu_alpha_per_k"] = float(cu_alpha_per_k)
+    if nonlinear_convection:
+        merged["nonlinear_convection"] = True
+    elif "nonlinear_convection" not in merged:
+        merged["nonlinear_convection"] = False
+    if eps_customized or "emissivity" not in merged:
+        merged["emissivity"] = float(emissivity)
+    if auto_heat and board_data is not None and not merged.get("heat_sources"):
+        merged["heat_sources"] = infer_default_heat_sources(board_data)
     return merged
 
 
@@ -81,6 +116,9 @@ def create_mcp_server() -> Any:
         output_dir: str | None = None,
         temp_dependent_cu: bool = False,
         cu_alpha_per_k: float = 0.00393,
+        nonlinear_convection: bool = False,
+        emissivity: float = 0.85,
+        auto_heat: bool = False,
     ) -> dict[str, Any]:
         """Run coupled 2.5D FVM DC IR-Drop, steady-state thermal, Biot-Savart near-field, and EMI split-plane check.
 
@@ -90,9 +128,20 @@ def create_mcp_server() -> Any:
             output_dir: Optional output directory to save summary.json, thermal_emi_report.html, and report.md.
             temp_dependent_cu: Enable optional bidirectional electro-thermal sigma(T) iterations.
             cu_alpha_per_k: Copper temperature coefficient of resistance at 20 C (1/K, default 0.00393).
+            nonlinear_convection: Enable temperature-dependent natural convection + Stefan-Boltzmann radiation.
+            emissivity: Surface hemispherical emissivity in [0, 1] when nonlinear_convection is enabled (default 0.85).
+            auto_heat: Heuristically infer 1-2 default heat sources when sim_config has no heat_sources.
         """
         bp = load_board_physics(input_path)
-        eff_cfg = _apply_coupling_overrides(sim_config, temp_dependent_cu, cu_alpha_per_k)
+        eff_cfg = _apply_coupling_overrides(
+            sim_config,
+            temp_dependent_cu=temp_dependent_cu,
+            cu_alpha_per_k=cu_alpha_per_k,
+            nonlinear_convection=nonlinear_convection,
+            emissivity=emissivity,
+            auto_heat=auto_heat,
+            board_data=bp,
+        )
         res = run_coupled_simulation(bp, eff_cfg)
         artifacts: list[str] = []
         if output_dir:
@@ -234,6 +283,107 @@ def create_mcp_server() -> Any:
             "writeback": wb_result,
             "artifacts": artifacts,
         }
+
+    @mcp.tool()
+    def run_design_sweep(
+        input_path: str,
+        sim_config: dict[str, Any] | None = None,
+        target_net: str | None = None,
+        t_threshold_c: float = 80.0,
+        pitch_mm: float = 1.2,
+        hole_diameter_mm: float = 0.30,
+        via_diameter_mm: float = 0.60,
+        clearance_mm: float = 0.25,
+        max_vias: int = 36,
+        auto_heat: bool = False,
+        output_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Compare 4 classic PCB thermal engineering schemes (FR-4 1oz, FR-4 2oz, FR-4 1oz+vias, Aluminum MCPCB).
+
+        Args:
+            input_path: Path to an EasyEDA Pro project (.eprj3/.epcb2/.epro2) or board_physics.json.
+            sim_config: Optional base simulation configuration dict.
+            target_net: Target copper net for FR-4 thermal via array (auto-detected if omitted).
+            t_threshold_c: Hotspot temperature threshold (deg C) for thermal via placement.
+            pitch_mm: Thermal via center-to-center pitch (mm).
+            hole_diameter_mm: Thermal via drill diameter (mm).
+            via_diameter_mm: Thermal via pad outer diameter (mm).
+            clearance_mm: Minimum clearance to all-layer foreign copper, drills, and keepouts (mm).
+            max_vias: Maximum number of planned thermal vias.
+            auto_heat: Heuristically infer 1-2 default heat sources when sim_config has no heat_sources.
+            output_dir: Optional output directory to save sweep_summary.json and sweep_report.md.
+        """
+        bp = load_board_physics(input_path)
+        eff_cfg = _apply_coupling_overrides(sim_config, auto_heat=auto_heat, board_data=bp)
+        sweep_res = _run_design_sweep(
+            bp,
+            base_sim_config=eff_cfg,
+            target_net=target_net,
+            t_threshold_c=t_threshold_c,
+            pitch_mm=pitch_mm,
+            hole_diameter_mm=hole_diameter_mm,
+            via_diameter_mm=via_diameter_mm,
+            clearance_mm=clearance_mm,
+            max_vias=max_vias,
+            force_vias=True,
+        )
+        artifacts: list[str] = []
+        if output_dir:
+            out = Path(output_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "sweep_summary.json").write_text(
+                json.dumps(sweep_res, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            (out / "sweep_report.md").write_text(generate_sweep_markdown(sweep_res), encoding="utf-8")
+            artifacts = ["sweep_summary.json", "sweep_report.md"]
+        return {**sweep_res, "artifacts": artifacts}
+
+    @mcp.tool()
+    def run_transient_thermal(
+        input_path: str,
+        sim_config: dict[str, Any] | None = None,
+        duration_s: float = 120.0,
+        dt_s: float = 5.0,
+        load_mode: str = "step",
+        pulse_period_s: float = 10.0,
+        duty_cycle: float = 0.5,
+        auto_heat: bool = False,
+        output_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Run 2.5D implicit Backward-Euler transient thermal simulation (step or periodic PWM pulse load).
+
+        Args:
+            input_path: Path to an EasyEDA Pro project (.eprj3/.epcb2/.epro2) or board_physics.json.
+            sim_config: Optional simulation configuration dict.
+            duration_s: Total transient simulation duration in seconds (default 120.0).
+            dt_s: Implicit Backward-Euler time step in seconds (default 5.0).
+            load_mode: Power waveform mode, either 'step' or 'pulse' (default 'step').
+            pulse_period_s: PWM period in seconds when load_mode='pulse' (default 10.0).
+            duty_cycle: PWM duty cycle in (0, 1] when load_mode='pulse' (default 0.5).
+            auto_heat: Heuristically infer 1-2 default heat sources when sim_config has no heat_sources.
+            output_dir: Optional output directory to save transient_summary.json and transient_report.html.
+        """
+        bp = load_board_physics(input_path)
+        eff_cfg = _apply_coupling_overrides(sim_config, auto_heat=auto_heat, board_data=bp)
+        tr_res = run_transient_thermal_simulation(
+            bp,
+            sim_config=eff_cfg,
+            duration_s=duration_s,
+            dt_s=dt_s,
+            load_mode=load_mode,
+            pulse_period_s=pulse_period_s,
+            duty_cycle=duty_cycle,
+        )
+        artifacts: list[str] = []
+        if output_dir:
+            out = Path(output_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "transient_summary.json").write_text(
+                json.dumps(tr_res, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            generate_transient_html_report(tr_res, output_path=out / "transient_report.html")
+            artifacts = ["transient_summary.json", "transient_report.html"]
+        return {**tr_res, "artifacts": artifacts}
 
     return mcp
 

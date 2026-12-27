@@ -1051,3 +1051,363 @@ render();
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(html, encoding="utf-8")
     return html
+
+
+def generate_transient_html_report(
+    transient_result: dict[str, Any],
+    output_path: Path | str | None = None,
+) -> str:
+    """Render a zero-CDN, self-contained Simplified Chinese HTML5 Canvas transient thermal report."""
+    payload = {k: v for k, v in transient_result.items() if k != "T_final_grid"}
+    payload_clean = _sanitize_json_numbers(payload)
+    payload_json = (
+        json.dumps(payload_clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>eprj3-thermo · 2.5D 瞬态热响应曲线报告</title>
+<style>
+  :root {{
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --warn: #f59e0b;
+    --ok: #22c55e;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    line-height: 1.5;
+  }}
+  header {{
+    padding: 16px 24px;
+    background: linear-gradient(90deg, #0b1220, #16233b);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }}
+  header h1 {{ margin: 0; font-size: 18px; font-weight: 700; }}
+  .badge {{
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: #1d4ed8;
+    color: #fff;
+    margin-left: 8px;
+  }}
+  .wrap {{ max-width: 1120px; margin: 0 auto; padding: 18px 20px 36px; }}
+  .disclaimer {{
+    background: #172554;
+    border-left: 4px solid var(--accent);
+    padding: 10px 14px;
+    border-radius: 6px;
+    font-size: 13px;
+    color: #dbeafe;
+    margin-bottom: 16px;
+  }}
+  .kpis {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }}
+  .kpi {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }}
+  .kpi .label {{ font-size: 12px; color: var(--muted); }}
+  .kpi .val {{ font-size: 21px; font-weight: 700; margin-top: 2px; }}
+  .kpi .sub {{ font-size: 12px; color: var(--muted); margin-top: 2px; }}
+  .card {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+  }}
+  .legend {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    font-size: 12.5px;
+    margin-bottom: 10px;
+    color: #cbd5e1;
+  }}
+  .leg-item {{ display: flex; align-items: center; gap: 6px; }}
+  .swatch {{ width: 16px; height: 3px; display: inline-block; border-radius: 2px; }}
+  .canvas-box {{
+    background: #090e1a;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px;
+  }}
+  canvas {{ width: 100%; height: auto; display: block; }}
+  .probe {{
+    margin-top: 10px;
+    padding: 8px 12px;
+    background: #0b1220;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 13px;
+    color: #cbd5e1;
+  }}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="tr-title">eprj3-thermo · 2.5D 瞬态热响应曲线报告</h1>
+  <div id="tr-meta" style="font-size:13px;color:#94a3b8;"></div>
+</header>
+<div class="wrap">
+  <div class="disclaimer">
+    物理建模口径声明：本报告基于 2.5D 隐式 Backward Euler 有限体积瞬态近似求解器（集总铜/基材体积热容 + 稳态自然对流边界），适用于阶跃温升时间常数估算与脉冲占空比温波评估，不替代三维瞬态 CFD 仿真或实测热电偶/热像仪数据。
+  </div>
+  <div class="kpis" id="tr-kpis"></div>
+  <div class="card">
+    <div class="legend">
+      <span class="leg-item"><span class="swatch" style="background:#f97316;"></span>顶层峰值温度 T_top_max</span>
+      <span class="leg-item"><span class="swatch" style="background:#38bdf8;"></span>底层峰值温度 T_bot_max</span>
+      <span class="leg-item"><span class="swatch" style="background:#22c55e;"></span>顶层均值温度 T_top_mean</span>
+      <span class="leg-item"><span class="swatch" style="background:#ef4444;"></span>稳态参考线</span>
+      <span class="leg-item"><span class="swatch" style="background:#facc15;"></span>热时间常数 τ₆₃%</span>
+      <span class="leg-item"><span class="swatch" style="background:rgba(245,158,11,0.35);height:10px;"></span>脉冲负载功率占空比</span>
+    </div>
+    <div class="canvas-box">
+      <canvas id="tr-canvas" width="960" height="460"></canvas>
+    </div>
+    <div class="probe" id="tr-probe">移动鼠标到曲线区域查看各时间步的瞬态温度与区间平均功耗占比...</div>
+  </div>
+</div>
+
+<script>
+const TR = {payload_json};
+
+function escHtml(v) {{
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}}
+
+const modeLabel = TR.load_mode === "pulse"
+  ? `周期脉冲 (P=${{TR.pulse_period_s}} s, D=${{(Number(TR.duty_cycle || 0) * 100).toFixed(0)}}%)`
+  : "阶跃恒定负载 (step)";
+document.getElementById("tr-title").innerHTML =
+  `eprj3-thermo · ${{escHtml(TR.source_name || "PCB")}} 瞬态热响应 <span class="badge">${{escHtml(modeLabel)}}</span>`;
+document.getElementById("tr-meta").textContent =
+  `基材 ${{TR.substrate}} · 网格 ${{TR.grid_mm}} mm · 时长 ${{TR.duration_s}} s (dt=${{TR.dt_s}} s, ${{TR.n_steps}} 步) · 耗时 ${{TR.solve_ms}} ms`;
+
+const tauTxt = (TR.tau_63_top_s !== null && TR.tau_63_top_s !== undefined)
+  ? `${{Number(TR.tau_63_top_s).toFixed(2)}} s`
+  : (TR.load_mode === "step" ? "未在当前时长达到 63.2%" : "脉冲模式不适用");
+
+const kpis = [
+  {{
+    label: "顶层末温 / 稳态参考",
+    val: `${{Number(TR.T_top_final_c).toFixed(2)}} °C`,
+    sub: TR.steady_T_top_max_c !== undefined ? `稳态参考: ${{Number(TR.steady_T_top_max_c).toFixed(2)}} °C` : "—"
+  }},
+  {{
+    label: "底层末温",
+    val: `${{Number(TR.T_bot_final_c).toFixed(2)}} °C`,
+    sub: TR.steady_T_bot_max_c !== undefined ? `稳态参考: ${{Number(TR.steady_T_bot_max_c).toFixed(2)}} °C` : "—"
+  }},
+  {{
+    label: "热时间常数 τ₆₃%（顶层）",
+    val: tauTxt,
+    sub: "基于真实稳态温升 63.2% 基准"
+  }},
+  {{
+    label: "峰值功耗 / 总热容",
+    val: `${{Number(TR.total_power_peak_w).toFixed(3)}} W`,
+    sub: `等效热容 ${{Number(TR.total_thermal_mass_j_k).toFixed(2)}} J/K`
+  }}
+];
+document.getElementById("tr-kpis").innerHTML = kpis.map(k =>
+  `<div class="kpi"><div class="label">${{escHtml(k.label)}}</div><div class="val">${{escHtml(k.val)}}</div><div class="sub">${{escHtml(k.sub)}}</div></div>`
+).join("");
+
+const canvas = document.getElementById("tr-canvas");
+const ctx = canvas.getContext("2d");
+const pad = {{ l: 64, r: 28, t: 24, b: 46 }};
+const ts = TR.t_s || [0];
+const yTop = TR.T_top_max_c || [25];
+const yBot = TR.T_bot_max_c || [25];
+const yMean = TR.T_top_mean_c || [25];
+const pScale = TR.power_scale || [];
+const steadyTop = (TR.steady_T_top_max_c !== undefined && TR.steady_T_top_max_c !== null) ? Number(TR.steady_T_top_max_c) : null;
+
+const tMax = Math.max(1e-6, ts[ts.length - 1]);
+let yMin = Math.min(...yTop, ...yBot, ...yMean);
+let yMax = Math.max(...yTop, ...yBot, ...yMean, steadyTop !== null ? steadyTop : -Infinity);
+const ySpan = Math.max(1.0, yMax - yMin);
+yMin = Math.floor(yMin - 0.06 * ySpan);
+yMax = Math.ceil(yMax + 0.08 * ySpan);
+
+const plotW = canvas.width - pad.l - pad.r;
+const plotH = canvas.height - pad.t - pad.b;
+const tx = (t) => pad.l + (t / tMax) * plotW;
+const ty = (y) => pad.t + (1.0 - (y - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
+
+function drawChart(hoverIdx) {{
+  ctx.fillStyle = "#090e1a";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Shaded pulse power_scale bars (bottom band + subtle vertical wash)
+  if (TR.load_mode === "pulse" && pScale.length === ts.length) {{
+    for (let i = 1; i < ts.length; i++) {{
+      const s = Number(pScale[i] || 0);
+      if (s <= 0) continue;
+      const x0 = tx(ts[i - 1]);
+      const x1 = tx(ts[i]);
+      ctx.fillStyle = `rgba(245, 158, 11, ${{(0.10 + 0.16 * s).toFixed(3)}})`;
+      ctx.fillRect(x0, pad.t, Math.max(1, x1 - x0), plotH);
+      ctx.fillStyle = "rgba(245, 158, 11, 0.55)";
+      const bh = Math.max(2, s * 18);
+      ctx.fillRect(x0, pad.t + plotH - bh, Math.max(1, x1 - x0), bh);
+    }}
+  }}
+
+  // Grid lines & axes ticks
+  ctx.strokeStyle = "#1e293b";
+  ctx.lineWidth = 1;
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "11.5px sans-serif";
+  for (let g = 0; g <= 5; g++) {{
+    const yv = yMin + (g / 5) * (yMax - yMin);
+    const py = ty(yv);
+    ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(pad.l + plotW, py); ctx.stroke();
+    ctx.textAlign = "right";
+    ctx.fillText(`${{yv.toFixed(1)}} °C`, pad.l - 8, py + 4);
+  }}
+  for (let g = 0; g <= 6; g++) {{
+    const tv = (g / 6) * tMax;
+    const px = tx(tv);
+    ctx.beginPath(); ctx.moveTo(px, pad.t); ctx.lineTo(px, pad.t + plotH); ctx.stroke();
+    ctx.textAlign = "center";
+    ctx.fillText(`${{tv.toFixed(1)}} s`, px, pad.t + plotH + 18);
+  }}
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#cbd5e1";
+  ctx.fillText("时间 t (s)", pad.l + plotW / 2, canvas.height - 8);
+
+  // Steady-state reference dashed line
+  if (steadyTop !== null) {{
+    const psy = ty(steadyTop);
+    ctx.save();
+    ctx.strokeStyle = "#ef4444";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(pad.l, psy); ctx.lineTo(pad.l + plotW, psy); ctx.stroke();
+    ctx.fillStyle = "#fca5a5";
+    ctx.textAlign = "right";
+    ctx.fillText(`稳态参考 ${{steadyTop.toFixed(2)}} °C`, pad.l + plotW - 6, psy - 6);
+    ctx.restore();
+  }}
+
+  // tau_63 marker
+  if (TR.tau_63_top_s !== null && TR.tau_63_top_s !== undefined) {{
+    const tauT = Number(TR.tau_63_top_s);
+    const px = tx(tauT);
+    const refT = steadyTop !== null ? steadyTop : yTop[yTop.length - 1];
+    const t63Y = yTop[0] + (1 - Math.exp(-1)) * (refT - yTop[0]);
+    const py = ty(t63Y);
+    ctx.save();
+    ctx.strokeStyle = "#facc15";
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(px, pad.t); ctx.lineTo(px, pad.t + plotH); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#facc15";
+    ctx.beginPath(); ctx.arc(px, py, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.textAlign = "left";
+    ctx.fillText(`τ₆₃% = ${{tauT.toFixed(2)}} s (${{t63Y.toFixed(1)}} °C)`, Math.min(px + 8, pad.l + plotW - 150), Math.max(pad.t + 16, py - 8));
+    ctx.restore();
+  }}
+
+  function drawLine(arr, color, width, dashed) {{
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    if (dashed) ctx.setLineDash([5, 3]);
+    ctx.beginPath();
+    for (let i = 0; i < ts.length; i++) {{
+      const px = tx(ts[i]), py = ty(arr[i]);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }}
+    ctx.stroke();
+    ctx.restore();
+  }}
+
+  drawLine(yMean, "#22c55e", 1.8, true);
+  drawLine(yBot, "#38bdf8", 2.0, false);
+  drawLine(yTop, "#f97316", 2.5, false);
+
+  // Border frame
+  ctx.strokeStyle = "#475569";
+  ctx.lineWidth = 1.2;
+  ctx.strokeRect(pad.l, pad.t, plotW, plotH);
+
+  // Hover crosshair
+  if (hoverIdx !== null && hoverIdx >= 0 && hoverIdx < ts.length) {{
+    const hx = tx(ts[hoverIdx]);
+    ctx.save();
+    ctx.strokeStyle = "rgba(226,232,240,0.45)";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + plotH); ctx.stroke();
+    ctx.fillStyle = "#f97316";
+    ctx.beginPath(); ctx.arc(hx, ty(yTop[hoverIdx]), 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#38bdf8";
+    ctx.beginPath(); ctx.arc(hx, ty(yBot[hoverIdx]), 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }}
+}}
+
+canvas.addEventListener("mousemove", (e) => {{
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (canvas.width / rect.width);
+  if (mx < pad.l || mx > pad.l + plotW) return;
+  const tHover = ((mx - pad.l) / plotW) * tMax;
+  let best = 0, bestD = Infinity;
+  for (let i = 0; i < ts.length; i++) {{
+    const d = Math.abs(ts[i] - tHover);
+    if (d < bestD) {{ bestD = d; best = i; }}
+  }}
+  drawChart(best);
+  const ps = pScale[best] !== undefined ? Number(pScale[best]).toFixed(2) : "1.00";
+  document.getElementById("tr-probe").textContent =
+    `t = ${{ts[best]}} s | 顶层峰值: ${{Number(yTop[best]).toFixed(2)}} °C | 底层峰值: ${{Number(yBot[best]).toFixed(2)}} °C | 顶层均值: ${{Number(yMean[best]).toFixed(2)}} °C | 区间平均功耗占比: ${{ps}}`;
+}});
+
+drawChart(null);
+</script>
+</body>
+</html>
+"""
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(html, encoding="utf-8")
+    return html
