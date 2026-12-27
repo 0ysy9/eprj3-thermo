@@ -126,6 +126,7 @@ def generate_markdown_report(
     plan: dict[str, Any] | None = None,
     writeback_result: dict[str, Any] | None = None,
     joint_eco: dict[str, Any] | None = None,
+    dfm_audit: dict[str, Any] | None = None,
 ) -> str:
     """Generate a concise Simplified Chinese Markdown engineering summary report."""
     s = before.summary
@@ -317,6 +318,36 @@ def generate_markdown_report(
                 f"磁盘校验 `{wb_trk.get('disk_verified_count', 0)}`，残留活动会话 `{wb_trk.get('residual_active_sessions', 0)}`）"
             )
 
+    if dfm_audit:
+        vc = dfm_audit.get("violation_counts") or {}
+        pass_cn = "通过 (PASS)" if dfm_audit.get("pass") else "未通过 (FAIL)"
+        lines.extend(
+            [
+                "",
+                "## IPC-2152 / IPC-2221B 电气-热 DFM 合规审计",
+                "",
+                f"- **审计结论**：**`{pass_cn}`** · 合规评分 **`{dfm_audit.get('score_100', 0)} / 100`**",
+                f"- **违例统计**：严重 `{vc.get('critical', 0)}` / 错误 `{vc.get('error', 0)}` / 告警 `{vc.get('warning', 0)}`（总计 `{vc.get('total', 0)}` 项）",
+                f"- **摘要**：{dfm_audit.get('summary_message', '')}",
+            ]
+        )
+        viols = dfm_audit.get("violations") or []
+        if viols:
+            lines.extend(
+                [
+                    "",
+                    "| 严重级 | 类别 | 对象 | 实测值 | 阈值 | 说明与修复建议 |",
+                    "| :--- | :--- | :--- | ---: | ---: | :--- |",
+                ]
+            )
+            for v in viols[:15]:
+                u = v.get("unit", "")
+                lines.append(
+                    f"| `{v['severity']}` | `{v['category']}` | `{v.get('target', '')}` | "
+                    f"`{v.get('actual_value')} {u}` | `{v.get('limit_value')} {u}` | "
+                    f"{v.get('message', '')} {v.get('fix', '')} |"
+                )
+
     lines.append("")
     return "\n".join(lines)
 
@@ -329,6 +360,7 @@ def generate_html_report(
     writeback_result: dict[str, Any] | None = None,
     output_path: Path | str | None = None,
     joint_eco: dict[str, Any] | None = None,
+    dfm_audit: dict[str, Any] | None = None,
 ) -> str:
     """Render a zero-CDN, self-contained Simplified Chinese interactive HTML5 Canvas report."""
     has_after = after is not None and after is not before
@@ -378,6 +410,7 @@ def generate_html_report(
         "plan": plan or {},
         "writeback": writeback_result or {},
         "joint_eco": joint_eco or {},
+        "dfm_audit": dfm_audit or {},
     }
 
     payload_clean = _sanitize_json_numbers(payload)
@@ -623,6 +656,11 @@ def generate_html_report(
       <h3>EMI 跨参考平面分割检查</h3>
       <div id="emi-box"></div>
 
+      <div id="dfm-section" style="display:none;">
+        <h3>IPC-2152 / IPC-2221B 电气-热 DFM 合规审计</h3>
+        <div id="dfm-box"></div>
+      </div>
+
       <h3>显式边界条件与材料假设</h3>
       <table id="bc-table"></table>
     </div>
@@ -805,6 +843,26 @@ if (emi.crossings && emi.crossings.length) {{
     `</table>`;
 }} else {{
   document.getElementById("emi-box").innerHTML = `<p style="font-size:12.5px;color:#22c55e;margin:0 0 10px;">未检出跨参考平面（${{escHtml(emi.reference_net || "自动")}}）分割走线。</p>`;
+}}
+
+if (DATA.dfm_audit && DATA.dfm_audit.schema_version) {{
+  const dfm = DATA.dfm_audit;
+  const vc = dfm.violation_counts || {{}};
+  const sec = document.getElementById("dfm-section");
+  if (sec) sec.style.display = "block";
+  const badgeColor = dfm.pass ? "#22c55e" : "#ef4444";
+  const badgeLabel = dfm.pass ? "PASS 通过" : "FAIL 未通过";
+  let dfmHtml = `<div class="notice ${{dfm.pass ? "" : "warn"}}">` +
+    `<span style="display:inline-block;padding:1px 7px;border-radius:999px;font-weight:700;font-size:11px;background:${{badgeColor}};color:#0f172a;margin-right:6px;">${{escHtml(badgeLabel)}}</span>` +
+    `<b>评分 ${{escHtml(dfm.score_100)}} / 100</b>（严重 ${{escHtml(vc.critical || 0)}} · 错误 ${{escHtml(vc.error || 0)}} · 告警 ${{escHtml(vc.warning || 0)}}）` +
+    `<div style="margin-top:4px;">${{escHtml(dfm.summary_message || "")}}</div></div>`;
+  if (dfm.violations && dfm.violations.length) {{
+    dfmHtml += `<table><tr><th>级别</th><th>规则</th><th>对象</th><th>实测 / 限值</th></tr>` +
+      dfm.violations.slice(0, 12).map(v =>
+        `<tr><td>${{escHtml(v.severity)}}</td><td>${{escHtml(v.rule)}}</td><td>${{escHtml(v.target)}}</td><td>${{escHtml(v.actual_value)}} / ${{escHtml(v.limit_value)}} ${{escHtml(v.unit || "")}}</td></tr>`
+      ).join("") + `</table>`;
+  }}
+  document.getElementById("dfm-box").innerHTML = dfmHtml;
 }}
 
 const pthBefore = sb.thermal.pth_barrels_applied ?? 0;

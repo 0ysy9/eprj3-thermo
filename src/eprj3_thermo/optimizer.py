@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
+from eprj3_thermo.dfm import audit_electrical_thermal_dfm, ipc2221b_min_clearance_mm
 from eprj3_thermo.parser import hole_capsule_mm, rasterize_foreign_net_mask, rasterize_net_mask
 from eprj3_thermo.solver import (
     CoupledSimulationResult,
@@ -23,9 +24,11 @@ from eprj3_thermo.solver import (
 
 __all__ = [
     "analyze_dc_bottleneck_tracks",
+    "audit_electrical_thermal_dfm",
     "evaluate_before_after",
     "evaluate_trace_widening_before_after",
     "generate_sweep_markdown",
+    "ipc2221b_min_clearance_mm",
     "plan_thermal_vias",
     "plan_trace_widening",
     "run_design_sweep",

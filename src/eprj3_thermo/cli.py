@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from eprj3_thermo import __version__
+from eprj3_thermo.dfm import audit_electrical_thermal_dfm
 from eprj3_thermo.optimizer import (
     evaluate_before_after,
     evaluate_trace_widening_before_after,
@@ -276,6 +277,19 @@ def _cmd_widen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_net_voltages_arg(raw: str | None) -> dict[str, float] | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    if s.startswith("{"):
+        data = json.loads(s)
+    else:
+        data = json.loads(Path(s).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("--net-voltages-json must decode to a JSON object mapping net names to voltages")
+    return {str(k): float(v) for k, v in data.items()}
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     bp = load_board_physics(args.input)
     cfg = _load_sim_config(args, board_data=bp)
@@ -318,14 +332,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         vias_added = int(ev["comparison"]["vias_added"])
 
     after = after_vias
+    bp_final = bp_after_vias
+    if wb_result is None and plan.get("planned_vias"):
+        bp_final = copy.deepcopy(bp)
+        bp_final["vias"] = list(bp_final.get("vias") or []) + list(plan["planned_vias"])
     joint_eco: dict[str, Any] | None = None
     if getattr(args, "widen_tracks", False):
-        if wb_result is not None:
-            bp_for_widen = bp_after_vias
-        else:
-            bp_for_widen = copy.deepcopy(bp)
-            if plan.get("planned_vias"):
-                bp_for_widen["vias"] = list(bp_for_widen.get("vias") or []) + list(plan["planned_vias"])
+        bp_for_widen = bp_final
         widening_plan = plan_trace_widening(
             bp_for_widen,
             after_vias,
@@ -352,6 +365,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 )
                 tracks_widened = int(wb_tracks_result.get("modified_count", 0))
                 bp_after_joint = load_board_physics(args.writeback_dir)
+                bp_final = bp_after_joint
                 after = run_coupled_simulation(bp_after_joint, cfg)
         elif widening_plan["planned_count"] > 0:
             bp_joint = copy.deepcopy(bp)
@@ -364,6 +378,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 if tid in width_map:
                     trk["width_mm"] = width_map[tid]
             after = run_coupled_simulation(bp_joint, cfg, extra_vias=plan["planned_vias"])
+            bp_final = copy.deepcopy(bp_joint)
+            if plan.get("planned_vias"):
+                bp_final["vias"] = list(bp_final.get("vias") or []) + list(plan["planned_vias"])
             tracks_widened = len(widening_plan["planned_tracks"])
 
         net_hint = (
@@ -408,6 +425,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
         ),
     }
 
+    dfm_audit: dict[str, Any] | None = None
+    if getattr(args, "dfm_audit", False):
+        net_voltages = _parse_net_voltages_arg(getattr(args, "net_voltages_json", None))
+        dfm_audit = audit_electrical_thermal_dfm(
+            bp_final,
+            after,
+            max_temp_c=args.dfm_max_temp,
+            min_clearance_mm=args.dfm_min_clearance,
+            min_edge_margin_mm=args.dfm_min_edge_margin,
+            net_voltages=net_voltages,
+        )
+
     summary_payload: dict[str, Any] = {
         "before": before.summary,
         "after": after.summary,
@@ -417,6 +446,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     }
     if joint_eco is not None:
         summary_payload["joint_eco"] = joint_eco
+    if dfm_audit is not None:
+        summary_payload["dfm_audit"] = dfm_audit
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -430,6 +461,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         writeback_result=wb_result,
         output_path=out_dir / "thermal_emi_report.html",
         joint_eco=joint_eco,
+        dfm_audit=dfm_audit,
     )
     (out_dir / "report.md").write_text(
         generate_markdown_report(
@@ -438,6 +470,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             plan=plan,
             writeback_result=wb_result,
             joint_eco=joint_eco,
+            dfm_audit=dfm_audit,
         ),
         encoding="utf-8",
     )
@@ -453,6 +486,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     }
     if joint_eco is not None:
         stdout_payload["joint_eco"] = joint_eco
+    if dfm_audit is not None:
+        stdout_payload["dfm_audit"] = dfm_audit
     print(dumps_strict_json(stdout_payload))
     return 0
 
@@ -660,6 +695,36 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=6.0,
         help="Maximum track width (mm) used by --widen-tracks (default: 6.0)",
+    )
+    p_run.add_argument(
+        "--dfm-audit",
+        action="store_true",
+        default=False,
+        help="Enable opt-in IPC-2152 / IPC-2221B electrical-thermal & drill DFM compliance audit",
+    )
+    p_run.add_argument(
+        "--dfm-max-temp",
+        type=float,
+        default=105.0,
+        help="Maximum allowed board/hotspot temperature (C) for --dfm-audit (default: 105.0)",
+    )
+    p_run.add_argument(
+        "--dfm-min-clearance",
+        type=float,
+        default=0.20,
+        help="Baseline minimum foreign-net clearance (mm) for --dfm-audit (default: 0.20)",
+    )
+    p_run.add_argument(
+        "--dfm-min-edge-margin",
+        type=float,
+        default=0.50,
+        help="Minimum track-to-board/cutout edge clearance (mm) for --dfm-audit (default: 0.50)",
+    )
+    p_run.add_argument(
+        "--net-voltages-json",
+        type=str,
+        default=None,
+        help="Optional JSON file path or inline JSON object mapping net names to voltages (V) for IPC-2221B",
     )
     p_run.add_argument("-o", "--out-dir", default="out", help="Output directory for HTML/MD/JSON artifacts")
     p_run.add_argument("--writeback-dir", default=None, help="Optional isolated copy dir for CLI via writeback")
