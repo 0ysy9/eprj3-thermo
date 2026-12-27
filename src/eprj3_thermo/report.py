@@ -215,6 +215,24 @@ def generate_markdown_report(
                 f"`{pn['bottleneck_mm']}` | `{pn['bottleneck_layer']}` |"
             )
 
+    advisories = s.get("dc_bottleneck_advisories") or []
+    if advisories:
+        lines.extend(
+            [
+                "",
+                "### 工程优化建议（DC 瓶颈走线加宽顾问）",
+                "",
+                "| 网络 | 走线 ID | 所在层 | 现线宽 | 建议线宽 | 预计降流/降焦耳热 | 建议说明 |",
+                "| :--- | :--- | :--- | ---: | ---: | ---: | :--- |",
+            ]
+        )
+        for adv in advisories:
+            lines.append(
+                f"| `{adv['net']}` | `{adv['track_id']}` | `{adv['layer']}` | "
+                f"`{adv['current_width_mm']:.2f} mm` | **`{adv['recommended_width_mm']:.2f} mm`** | "
+                f"**`-{adv['estimated_j_reduction_pct']:.1f}%`** | {adv['recommendation']} |"
+            )
+
     lines.extend(["", "## 4. EMI 跨参考平面分割与热环路检查", ""])
     lines.append(
         f"- 参考平面网络：`{emi.get('reference_net') or '未检出'}`；检出跨分割走线段数：**`{emi.get('crossing_count', 0)}`**"
@@ -685,10 +703,17 @@ if (DATA.writeback && DATA.writeback.status) {{
 document.getElementById("plan-box").innerHTML = planHtml;
 
 if (sb.power_nets && sb.power_nets.length) {{
-  document.getElementById("power-net-box").innerHTML = `<table>
+  let pnHtml = `<table>
     <tr><th>网络</th><th>电流</th><th>压降</th><th>焦耳热</th><th>峰值 J</th></tr>` +
     sb.power_nets.map(p => `<tr><td>${{escHtml(p.net)}}</td><td>${{escHtml(p.current_a)}} A</td><td>${{escHtml(p.ir_drop_mv)}} mV</td><td>${{escHtml(p.joule_power_mw)}} mW</td><td>${{escHtml(p.j_peak_amm2)}} A/mm²</td></tr>`).join("") +
     `</table>`;
+  if (sb.dc_bottleneck_advisories && sb.dc_bottleneck_advisories.length) {{
+    pnHtml += `<div class="notice warn"><b>工程优化建议（DC 瓶颈走线加宽）：</b><ul style="margin:4px 0 0 18px;padding:0;">` +
+      sb.dc_bottleneck_advisories.map(a =>
+        `<li>${{escHtml(a.net)}} [${{escHtml(a.layer)}} · ${{escHtml(a.track_id)}}]：线宽 ${{escHtml(a.current_width_mm)}} → <b>${{escHtml(a.recommended_width_mm)}} mm</b>（局部 J 降至 ${{escHtml(a.estimated_j_after_amm2)}} A/mm²，段内焦耳热预计降 -${{escHtml(a.estimated_local_joule_reduction_pct)}}%）</li>`
+      ).join("") + `</ul></div>`;
+  }}
+  document.getElementById("power-net-box").innerHTML = pnHtml;
 }} else {{
   document.getElementById("power-net-box").innerHTML = `<p style="font-size:12.5px;color:#94a3b8;margin:0 0 10px;">无已配置的大电流电源网络。</p>`;
 }}

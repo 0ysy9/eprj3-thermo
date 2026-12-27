@@ -14,7 +14,19 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 
 from eprj3_thermo.parser import hole_capsule_mm, rasterize_foreign_net_mask, rasterize_net_mask
-from eprj3_thermo.solver import CoupledSimulationResult, run_coupled_simulation
+from eprj3_thermo.solver import (
+    CoupledSimulationResult,
+    analyze_dc_bottleneck_tracks,
+    run_coupled_simulation,
+)
+
+__all__ = [
+    "analyze_dc_bottleneck_tracks",
+    "evaluate_before_after",
+    "generate_sweep_markdown",
+    "plan_thermal_vias",
+    "run_design_sweep",
+]
 
 
 def _point_to_segment_dist_mm(

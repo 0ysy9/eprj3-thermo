@@ -79,6 +79,7 @@ def get_default_sim_config() -> dict[str, Any]:
         "power_nets": [],
         "emi_ref_net": None,  # Auto-detect GND/largest plane if None
         "emi_check_nets": None,  # Check all non-reference nets if None
+        "j_limit_amm2": 35.0,  # Advisory current-density threshold (A/mm^2) for trace-widening guidance
     }
 
 
@@ -1474,6 +1475,121 @@ def _auto_select_source_sink(
     )
 
 
+def _pt_to_seg_dist_mm(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
+    vx, vy = x1 - x0, y1 - y0
+    l2 = vx * vx + vy * vy
+    if l2 < 1e-12:
+        return math.hypot(px - x0, py - y0)
+    t = max(0.0, min(1.0, ((px - x0) * vx + (py - y0) * vy) / l2))
+    return math.hypot(px - (x0 + t * vx), py - (y0 + t * vy))
+
+
+def analyze_dc_bottleneck_tracks(
+    board_data: dict[str, Any],
+    power_net_reports: list[dict[str, Any]],
+    copper_thick_m: list[float] | float,
+    j_limit_amm2: float = 35.0,
+) -> list[dict[str, Any]]:
+    """Read-only DC trace-widening advisor locating bottleneck track segments exceeding `j_limit_amm2`.
+
+    For each non-return power net with `j_peak_amm2 > j_limit_amm2`, finds the closest same-net,
+    same-layer track segment to `bottleneck_mm` and recommends:
+      recommended_width_mm = min(max(current_width_mm * (j_peak / j_limit), current_width_mm), 6.0)
+    along with estimated local current-density and local segment Joule-heat reduction.
+    """
+    if not math.isfinite(float(j_limit_amm2)) or float(j_limit_amm2) <= 0.0:
+        raise ValueError(f"j_limit_amm2 must be > 0, got {j_limit_amm2!r}")
+
+    copper_layers = board_data.get("copper_layers") or []
+    layer_name_to_id = {str(c.get("name", "")): int(c["layer_id"]) for c in copper_layers}
+    layer_id_to_idx = {int(c["layer_id"]): idx for idx, c in enumerate(copper_layers)}
+    tracks = board_data.get("tracks") or []
+
+    advisories: list[dict[str, Any]] = []
+    for pn in power_net_reports:
+        if pn.get("is_return_path"):
+            continue
+        j_peak = float(pn.get("j_peak_amm2") or 0.0)
+        if j_peak <= float(j_limit_amm2):
+            continue
+        net = str(pn.get("net") or "")
+        b_mm = pn.get("bottleneck_mm")
+        if not net or not b_mm or len(b_mm) != 2:
+            continue
+        bx, by = float(b_mm[0]), float(b_mm[1])
+        b_layer = str(pn.get("bottleneck_layer") or "")
+        b_lid = layer_name_to_id.get(b_layer)
+
+        # Rank same-net, same-layer tracks by edge distance (then narrower width, then center distance)
+        best_key: tuple[float, float, float] | None = None
+        best_trk: dict[str, Any] | None = None
+        best_center_dist = math.inf
+        for trk in tracks:
+            if trk.get("net") != net:
+                continue
+            if b_lid is not None and int(trk.get("layer_id", -1)) != b_lid:
+                continue
+            pts = trk.get("points_mm") or []
+            if len(pts) < 2:
+                continue
+            w_mm = float(trk.get("width_mm") or 0.0)
+            if w_mm <= 0.0:
+                continue
+            d_center = min(
+                _pt_to_seg_dist_mm(bx, by, float(pts[k][0]), float(pts[k][1]), float(pts[k + 1][0]), float(pts[k + 1][1]))
+                for k in range(len(pts) - 1)
+            )
+            d_edge = max(0.0, d_center - 0.5 * w_mm)
+            cand_key = (round(d_edge, 4), w_mm, d_center)
+            if best_key is None or cand_key < best_key:
+                best_key = cand_key
+                best_trk = trk
+                best_center_dist = d_center
+
+        if best_trk is None:
+            continue
+
+        cur_w = float(best_trk["width_mm"])
+        rec_w = min(max(cur_w * (j_peak / float(j_limit_amm2)), cur_w), 6.0)
+        scale = rec_w / cur_w
+        est_j_after = j_peak / scale
+        reduction_pct = (1.0 - 1.0 / scale) * 100.0
+
+        trk_lid = int(best_trk.get("layer_id", 1))
+        if isinstance(copper_thick_m, (list, tuple)):
+            li = layer_id_to_idx.get(trk_lid, 0)
+            t_cu_m = float(copper_thick_m[min(li, len(copper_thick_m) - 1)]) if copper_thick_m else 35e-6
+        else:
+            t_cu_m = float(copper_thick_m)
+
+        advisories.append(
+            {
+                "net": net,
+                "track_id": str(best_trk.get("id", "")),
+                "layer": b_layer or f"Layer_{trk_lid}",
+                "layer_id": trk_lid,
+                "bottleneck_mm": [round(bx, 3), round(by, 3)],
+                "current_a": float(pn.get("current_a", 0.0)),
+                "copper_thick_um": round(t_cu_m * 1e6, 1),
+                "j_peak_amm2": round(j_peak, 2),
+                "j_limit_amm2": round(float(j_limit_amm2), 2),
+                "current_width_mm": round(cur_w, 3),
+                "recommended_width_mm": round(rec_w, 3),
+                "width_scale_factor": round(scale, 2),
+                "estimated_j_after_amm2": round(est_j_after, 2),
+                "estimated_j_reduction_pct": round(reduction_pct, 1),
+                "estimated_local_joule_reduction_pct": round(reduction_pct, 1),
+                "distance_to_bottleneck_mm": round(best_center_dist, 3),
+                "recommendation": (
+                    f"网络 {net}（{b_layer or trk_lid}，走线 {best_trk.get('id', '')}）在 ({bx:.2f}, {by:.2f}) mm 处"
+                    f"载流密度达 {j_peak:.1f} A/mm²（超过阈值 {float(j_limit_amm2):.1f} A/mm²），"
+                    f"建议将线宽由 {cur_w:.2f} mm 加宽至 {rec_w:.2f} mm（预计局部电流密度与段内焦耳热降低 {reduction_pct:.1f}%）。"
+                ),
+            }
+        )
+    return advisories
+
+
 def run_coupled_simulation(
     board_data: dict[str, Any],
     sim_config: dict[str, Any] | None = None,
@@ -1914,12 +2030,18 @@ def run_coupled_simulation(
                 round(float(obs_ys_mm[hy.max()]), 2),
             ]
 
-    # 5. EMI split-plane crossing check
+    # 5. EMI split-plane crossing check & read-only DC bottleneck trace-widening advisory
     emi_split = check_emi_split_plane_crossings(
         board_data=board_data,
         grid=grid,
         ref_net=cfg.get("emi_ref_net"),
         check_nets=cfg.get("emi_check_nets"),
+    )
+    dc_advisories = analyze_dc_bottleneck_tracks(
+        board_data=board_data,
+        power_net_reports=power_net_reports,
+        copper_thick_m=grid.layer_cu_thick_m,
+        j_limit_amm2=float(cfg.get("j_limit_amm2", 35.0)),
     )
 
     top_iy, top_ix = th["top_hotspot_index"]
@@ -1958,6 +2080,7 @@ def run_coupled_simulation(
         "electro_thermal_coupling": coupling_info,
         "heat_sources": heat_source_reports,
         "power_nets": power_net_reports,
+        "dc_bottleneck_advisories": dc_advisories,
         "thermal": {
             "T_top_max_c": round(th["T_top_max_c"], 2),
             "T_bot_max_c": round(th["T_bot_max_c"], 2),
