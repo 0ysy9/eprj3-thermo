@@ -127,6 +127,7 @@ def generate_markdown_report(
     writeback_result: dict[str, Any] | None = None,
     joint_eco: dict[str, Any] | None = None,
     dfm_audit: dict[str, Any] | None = None,
+    emi_stitching: dict[str, Any] | None = None,
 ) -> str:
     """Generate a concise Simplified Chinese Markdown engineering summary report."""
     s = before.summary
@@ -318,6 +319,35 @@ def generate_markdown_report(
                 f"磁盘校验 `{wb_trk.get('disk_verified_count', 0)}`，残留活动会话 `{wb_trk.get('residual_active_sessions', 0)}`）"
             )
 
+    if emi_stitching:
+        ep = emi_stitching.get("plan") or {}
+        ec = emi_stitching.get("comparison") or {}
+        ewb = emi_stitching.get("writeback_emi")
+        lines.extend(
+            [
+                "",
+                "## 磁场 / EMI 避障缝合地孔闭环（看磁场改板）",
+                "",
+                f"- **规划状态**：`{ep.get('status', 'unknown')}`（目标回流网：`{ep.get('target_net') or '未识别'}`，规划地孔：`{ep.get('planned_count', 0)}` 颗，全层异网冲突：`{ep.get('foreign_net_conflicts', 0)}`）",
+                f"- **说明**：{ep.get('message', '')}",
+            ]
+        )
+        if ec:
+            lines.append(
+                f"- **近场峰值 $|\\mathbf{{B}}|$ 对比**：`{ec.get('peak_B_before_uT', 0.0):.2f} μT` → "
+                f"`{ec.get('peak_B_after_uT', 0.0):.2f} μT`（变化 `{ec.get('delta_peak_B_uT', 0.0):+.2f} μT`，降幅 `{ec.get('peak_B_reduction_pct', 0.0):+.2f}%`）"
+            )
+            if ec.get("split_crossings_B_before_uT") is not None:
+                lines.append(
+                    f"- **跨分割缝上方 $|\\mathbf{{B}}|$ 对比**：`{ec['split_crossings_B_before_uT']:.2f} μT` → "
+                    f"`{ec['split_crossings_B_after_uT']:.2f} μT`（变化 `{ec.get('delta_split_B_uT', 0.0):+.2f} μT`，降幅 `{ec.get('split_B_reduction_pct', 0.0):+.2f}%`）"
+                )
+        if ewb is not None:
+            lines.append(
+                f"- **EMI 地孔 CLI 回写**：`{ewb.get('status')}`（清单 `{ewb.get('manifest_file')}`，ECO 第 `{ewb.get('eco_round', 0)}` 轮，"
+                f"删除 `{ewb.get('deleted_count', 0)}` / 新建 `{ewb.get('created_count', 0)}`，残留活动会话 `{ewb.get('residual_active_sessions', 0)}`）"
+            )
+
     if dfm_audit:
         vc = dfm_audit.get("violation_counts") or {}
         pass_cn = "通过 (PASS)" if dfm_audit.get("pass") else "未通过 (FAIL)"
@@ -361,6 +391,7 @@ def generate_html_report(
     output_path: Path | str | None = None,
     joint_eco: dict[str, Any] | None = None,
     dfm_audit: dict[str, Any] | None = None,
+    emi_stitching: dict[str, Any] | None = None,
 ) -> str:
     """Render a zero-CDN, self-contained Simplified Chinese interactive HTML5 Canvas report."""
     has_after = after is not None and after is not before
@@ -410,6 +441,7 @@ def generate_html_report(
         "plan": plan or {},
         "writeback": writeback_result or {},
         "joint_eco": joint_eco or {},
+        "emi_stitching": emi_stitching or {},
         "dfm_audit": dfm_audit or {},
     }
 
@@ -811,6 +843,22 @@ if (DATA.joint_eco && DATA.joint_eco.stages) {{
     `</table>` +
     (DATA.joint_eco.writeback_tracks && DATA.joint_eco.writeback_tracks.status
       ? `<div style="margin-top:6px;font-size:12px;">走线回写：<b>${{escHtml(DATA.joint_eco.writeback_tracks.status)}}</b>（ECO 第 ${{escHtml(DATA.joint_eco.writeback_tracks.eco_round || 1)}} 轮，加宽 ${{escHtml(DATA.joint_eco.writeback_tracks.modified_count || 0)}} / 还原 ${{escHtml(DATA.joint_eco.writeback_tracks.restored_count || 0)}}）</div>`
+      : "") +
+    `</div>`;
+}}
+if (DATA.emi_stitching && DATA.emi_stitching.plan) {{
+  const ep = DATA.emi_stitching.plan;
+  const ec = DATA.emi_stitching.comparison || {{}};
+  const ewb = DATA.emi_stitching.writeback_emi;
+  const emiWarn = ep.status === "skipped_mcpcb" || ep.status === "skipped_no_safe_space";
+  planHtml += `<div class="notice ${{emiWarn ? "warn" : ""}}"><b>磁场 / EMI 缝合地孔闭环：</b>${{escHtml(ep.message || ep.status)}}` +
+    (ec.peak_B_before_uT != null
+      ? `<div style="margin-top:4px;font-size:12px;">峰值 |B|：${{escHtml(ec.peak_B_before_uT)}} → <b>${{escHtml(ec.peak_B_after_uT)}} μT</b>（降幅 ${{escHtml(ec.peak_B_reduction_pct)}}%）` +
+        (ec.split_crossings_B_before_uT != null ? ` · 跨缝 |B|：${{escHtml(ec.split_crossings_B_before_uT)}} → <b>${{escHtml(ec.split_crossings_B_after_uT)}} μT</b>` : "") +
+        `</div>`
+      : "") +
+    (ewb && ewb.status
+      ? `<div style="margin-top:4px;font-size:12px;">EMI 地孔回写：<b>${{escHtml(ewb.status)}}</b>（ECO 第 ${{escHtml(ewb.eco_round || 1)}} 轮，删除 ${{escHtml(ewb.deleted_count || 0)}} / 新建 ${{escHtml(ewb.created_count || 0)}}）</div>`
       : "") +
     `</div>`;
 }}

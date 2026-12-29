@@ -5,8 +5,10 @@ Subcommands:
   solve      Run 2.5D FVM electro-thermal + Biot-Savart + EMI split-plane solver
   optimize   Plan obstacle-avoiding same-net thermal via array (or safe-skip on MCPCB)
   widen      Plan obstacle-avoiding DC bottleneck trace widening (+ optional Before/After & CLI ECO writeback)
+  emi-fix    Plan obstacle-avoiding GND/return-net EMI stitching vias (+ optional Before/After & CLI ECO writeback)
+  snapshots  Export offline high-res PNG multiphysics field snapshots + strict JSON highlights for multimodal AI
   writeback  Idempotently write/replace planned vias into an isolated .eprj3 copy via lceda-pro CLI
-  run        End-to-end closed loop: parse -> solve -> optimize -> (optional --widen-tracks / writeback) -> report
+  run        End-to-end closed loop: parse -> solve -> optimize -> (optional --widen-tracks / --emi-stitching / --dfm-audit / --export-snapshots / writeback) -> report
   sweep      Compare 4 classic engineering variants (FR-4 1oz/2oz/thermal vias vs Aluminum MCPCB)
   transient  Run 2.5D implicit Backward-Euler transient thermal response (step or pulsed duty load)
   mcp        Start lightweight stdio MCP server
@@ -25,8 +27,10 @@ from eprj3_thermo import __version__
 from eprj3_thermo.dfm import audit_electrical_thermal_dfm
 from eprj3_thermo.optimizer import (
     evaluate_before_after,
+    evaluate_emi_stitching_before_after,
     evaluate_trace_widening_before_after,
     generate_sweep_markdown,
+    plan_emi_stitching_vias,
     plan_thermal_vias,
     plan_trace_widening,
     run_design_sweep,
@@ -38,6 +42,7 @@ from eprj3_thermo.report import (
     generate_markdown_report,
     generate_sweep_html_report,
     generate_transient_html_report,
+    render_multiphysics_snapshots,
 )
 from eprj3_thermo.solver import (
     CoupledSimulationResult,
@@ -47,8 +52,10 @@ from eprj3_thermo.solver import (
     run_transient_thermal_simulation,
 )
 from eprj3_thermo.writeback import (
+    EMI_MANIFEST_FILENAME,
     MANIFEST_FILENAME,
     TRACK_MANIFEST_FILENAME,
+    writeback_emi_vias,
     writeback_thermal_vias,
     writeback_trace_widening,
 )
@@ -277,6 +284,130 @@ def _cmd_widen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _compare_emi_results(
+    before: CoupledSimulationResult,
+    after: CoupledSimulationResult,
+    emi_vias_added: int,
+) -> dict[str, Any]:
+    from eprj3_thermo.optimizer import _sample_bmag_at_crossings
+
+    crossings = (before.summary.get("emi_split_plane") or {}).get("crossings") or []
+    b_before = float(before.summary["magnetic_near_field"]["peak_B_uT"])
+    b_after = float(after.summary["magnetic_near_field"]["peak_B_uT"])
+    b_red_pct = round(((b_before - b_after) / b_before) * 100.0, 2) if b_before > 1e-9 else 0.0
+    sb_before = _sample_bmag_at_crossings(before, crossings)
+    sb_after = _sample_bmag_at_crossings(after, crossings)
+    sb_delta = round(sb_after - sb_before, 3) if (sb_before is not None and sb_after is not None) else None
+    sb_red = (
+        round(((sb_before - sb_after) / sb_before) * 100.0, 2)
+        if (sb_before is not None and sb_after is not None and sb_before > 1e-9)
+        else (0.0 if sb_before is not None else None)
+    )
+    t_top_b = float(before.summary["thermal"]["T_top_max_c"])
+    t_top_a = float(after.summary["thermal"]["T_top_max_c"])
+    t_bot_b = float(before.summary["thermal"]["T_bot_max_c"])
+    t_bot_a = float(after.summary["thermal"]["T_bot_max_c"])
+    pns_b = before.summary.get("power_nets") or []
+    pns_a = after.summary.get("power_nets") or []
+    prim_b = next((p for p in pns_b if not p.get("is_return_path")), pns_b[0] if pns_b else None)
+    prim_a = next((p for p in pns_a if not p.get("is_return_path")), pns_a[0] if pns_a else None)
+    ret_b = next((p for p in pns_b if p.get("is_return_path")), None)
+    ret_a = next((p for p in pns_a if p.get("is_return_path")), None)
+    ir_pb = float(prim_b["ir_drop_mv"]) if prim_b else None
+    ir_pa = float(prim_a["ir_drop_mv"]) if prim_a else None
+    ir_rb = float(ret_b["ir_drop_mv"]) if ret_b else None
+    ir_ra = float(ret_a["ir_drop_mv"]) if ret_a else None
+    return {
+        "emi_vias_added": int(emi_vias_added),
+        "peak_B_before_uT": round(b_before, 3),
+        "peak_B_after_uT": round(b_after, 3),
+        "delta_peak_B_uT": round(b_after - b_before, 3),
+        "peak_B_reduction_pct": b_red_pct,
+        "split_crossings_B_before_uT": sb_before,
+        "split_crossings_B_after_uT": sb_after,
+        "delta_split_B_uT": sb_delta,
+        "split_B_reduction_pct": sb_red,
+        "T_top_before_c": round(t_top_b, 2),
+        "T_top_after_c": round(t_top_a, 2),
+        "delta_T_top_c": round(t_top_a - t_top_b, 2),
+        "T_bot_before_c": round(t_bot_b, 2),
+        "T_bot_after_c": round(t_bot_a, 2),
+        "delta_T_bot_c": round(t_bot_a - t_bot_b, 2),
+        "primary_ir_drop_before_mv": round(ir_pb, 3) if ir_pb is not None else None,
+        "primary_ir_drop_after_mv": round(ir_pa, 3) if ir_pa is not None else None,
+        "delta_primary_ir_drop_mv": round(ir_pa - ir_pb, 3) if (ir_pb is not None and ir_pa is not None) else None,
+        "return_ir_drop_before_mv": round(ir_rb, 3) if ir_rb is not None else None,
+        "return_ir_drop_after_mv": round(ir_ra, 3) if ir_ra is not None else None,
+        "delta_return_ir_drop_mv": round(ir_ra - ir_rb, 3) if (ir_rb is not None and ir_ra is not None) else None,
+    }
+
+
+def _cmd_emi_fix(args: argparse.Namespace) -> int:
+    bp = load_board_physics(args.input)
+    cfg = _load_sim_config(args, board_data=bp)
+    before = run_coupled_simulation(bp, cfg)
+    emi_plan = plan_emi_stitching_vias(
+        bp,
+        before,
+        return_net=args.return_net,
+        b_threshold_ratio=args.b_threshold_ratio,
+        pitch_mm=args.pitch,
+        hole_diameter_mm=args.hole_mm,
+        via_diameter_mm=args.via_mm,
+        clearance_mm=args.clearance,
+        board_edge_margin_mm=args.board_edge_margin,
+        max_vias=args.max_vias,
+    )
+
+    should_emi_eco = bool(
+        args.writeback_dir
+        and args.allow_existing_copy
+        and (Path(args.writeback_dir) / EMI_MANIFEST_FILENAME).exists()
+    )
+    wb_result: dict[str, Any] | None = None
+    if args.writeback_dir and (emi_plan["planned_count"] > 0 or should_emi_eco):
+        wb_result = writeback_emi_vias(
+            source_project=args.input,
+            output_dir=args.writeback_dir,
+            planned_vias=emi_plan["planned_vias"],
+            cli_bin=args.cli or os.environ.get("LCEDA_CLI_BIN", "lceda-pro"),
+            verify_reopen=not args.no_verify_reopen,
+            allow_existing_copy=args.allow_existing_copy,
+        )
+
+    comparison: dict[str, Any] | None = None
+    if args.eval_before_after:
+        if wb_result is not None and wb_result.get("status") in ("written", "cleared_empty"):
+            bp_after = load_board_physics(args.writeback_dir)
+            after = run_coupled_simulation(bp_after, cfg)
+            comparison = _compare_emi_results(before, after, int(wb_result.get("created_count", 0)))
+        else:
+            ev = evaluate_emi_stitching_before_after(bp, cfg, emi_plan, before_result=before)
+            comparison = ev["comparison"]
+
+    payload = {
+        "source": bp["source_name"],
+        "plan": emi_plan,
+        "comparison": comparison,
+        "writeback": wb_result,
+    }
+    if args.output:
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(dumps_strict_json(payload), encoding="utf-8")
+    print(dumps_strict_json(payload))
+    return 0
+
+
+def _cmd_snapshots(args: argparse.Namespace) -> int:
+    bp = load_board_physics(args.input)
+    cfg = _load_sim_config(args, board_data=bp)
+    res = run_coupled_simulation(bp, cfg)
+    manifest = render_multiphysics_snapshots(bp, res, args.out_dir, dpi=args.dpi)
+    print(dumps_strict_json(manifest))
+    return 0
+
+
 def _parse_net_voltages_arg(raw: str | None) -> dict[str, float] | None:
     if not raw:
         return None
@@ -411,6 +542,65 @@ def _cmd_run(args: argparse.Namespace) -> int:
             },
         }
 
+    emi_stitching: dict[str, Any] | None = None
+    emi_planned_vias: list[dict[str, Any]] | None = None
+    if getattr(args, "emi_stitching", False):
+        pre_emi_res = after
+        emi_plan = plan_emi_stitching_vias(
+            bp_final,
+            pre_emi_res,
+            return_net=getattr(args, "emi_return_net", None),
+            pitch_mm=float(getattr(args, "emi_pitch", 1.5)),
+            hole_diameter_mm=args.hole_mm,
+            via_diameter_mm=args.via_mm,
+            clearance_mm=args.clearance,
+            board_edge_margin_mm=float(getattr(args, "emi_board_edge_margin", 0.5)),
+            max_vias=int(getattr(args, "emi_max_vias", 32)),
+        )
+        emi_planned_vias = emi_plan.get("planned_vias") or []
+        wb_emi_result: dict[str, Any] | None = None
+        if args.writeback_dir:
+            wb_tracks_ran = bool(joint_eco and joint_eco.get("writeback_tracks") is not None)
+            copy_already_managed = wb_result is not None or wb_tracks_ran or (
+                args.allow_existing_copy and (Path(args.writeback_dir) / EMI_MANIFEST_FILENAME).exists()
+            )
+            should_emi_eco = bool(
+                args.allow_existing_copy and (Path(args.writeback_dir) / EMI_MANIFEST_FILENAME).exists()
+            )
+            if emi_plan["planned_count"] > 0 or should_emi_eco:
+                wb_emi_result = writeback_emi_vias(
+                    source_project=args.input,
+                    output_dir=args.writeback_dir,
+                    planned_vias=emi_plan["planned_vias"],
+                    cli_bin=args.cli or os.environ.get("LCEDA_CLI_BIN", "lceda-pro"),
+                    verify_reopen=not args.no_verify_reopen,
+                    allow_existing_copy=bool(args.allow_existing_copy or copy_already_managed),
+                )
+                bp_final = load_board_physics(args.writeback_dir)
+                after = run_coupled_simulation(bp_final, cfg)
+                emi_comp = _compare_emi_results(
+                    pre_emi_res, after, int(wb_emi_result.get("created_count", 0))
+                )
+            else:
+                emi_comp = _compare_emi_results(pre_emi_res, after, 0)
+        elif emi_plan["planned_count"] > 0:
+            ev_emi = evaluate_emi_stitching_before_after(
+                bp_final, cfg, emi_plan, before_result=pre_emi_res
+            )
+            after = ev_emi["after"]
+            emi_comp = ev_emi["comparison"]
+            bp_final = copy.deepcopy(bp_final)
+            bp_final["vias"] = list(bp_final.get("vias") or []) + list(emi_plan["planned_vias"])
+        else:
+            emi_comp = _compare_emi_results(pre_emi_res, after, 0)
+
+        emi_stitching = {
+            "enabled": True,
+            "plan": emi_plan,
+            "comparison": emi_comp,
+            "writeback_emi": wb_emi_result,
+        }
+
     comparison = {
         "vias_added": vias_added,
         "T_top_before_c": before.summary["thermal"]["T_top_max_c"],
@@ -437,6 +627,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
             net_voltages=net_voltages,
         )
 
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    artifacts = ["board_physics.json", "summary.json", "thermal_emi_report.html", "report.md"]
+
+    snapshots_manifest: dict[str, Any] | None = None
+    if getattr(args, "export_snapshots", False):
+        snap_dir = out_dir / "snapshots"
+        snapshots_manifest = render_multiphysics_snapshots(
+            bp,
+            before,
+            snap_dir,
+            after_result=after if after is not before else None,
+            planned_vias=plan.get("planned_vias") or None,
+            emi_vias=emi_planned_vias or None,
+            dpi=int(getattr(args, "snapshots_dpi", 160)),
+        )
+        artifacts.extend(f"snapshots/{im['filename']}" for im in snapshots_manifest["images"])
+        artifacts.append("snapshots/snapshots_manifest.json")
+
     summary_payload: dict[str, Any] = {
         "before": before.summary,
         "after": after.summary,
@@ -446,11 +655,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     }
     if joint_eco is not None:
         summary_payload["joint_eco"] = joint_eco
+    if emi_stitching is not None:
+        summary_payload["emi_stitching"] = emi_stitching
     if dfm_audit is not None:
         summary_payload["dfm_audit"] = dfm_audit
+    if snapshots_manifest is not None:
+        summary_payload["snapshots"] = snapshots_manifest
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "board_physics.json").write_text(dumps_strict_json(bp), encoding="utf-8")
     (out_dir / "summary.json").write_text(dumps_strict_json(summary_payload), encoding="utf-8")
     generate_html_report(
@@ -462,6 +673,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         output_path=out_dir / "thermal_emi_report.html",
         joint_eco=joint_eco,
         dfm_audit=dfm_audit,
+        emi_stitching=emi_stitching,
     )
     (out_dir / "report.md").write_text(
         generate_markdown_report(
@@ -471,6 +683,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             writeback_result=wb_result,
             joint_eco=joint_eco,
             dfm_audit=dfm_audit,
+            emi_stitching=emi_stitching,
         ),
         encoding="utf-8",
     )
@@ -482,12 +695,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "plan_status": plan["status"],
         "planned_vias": plan["planned_count"],
         "writeback": wb_result,
-        "artifacts": ["board_physics.json", "summary.json", "thermal_emi_report.html", "report.md"],
+        "artifacts": artifacts,
     }
     if joint_eco is not None:
         stdout_payload["joint_eco"] = joint_eco
+    if emi_stitching is not None:
+        stdout_payload["emi_stitching"] = emi_stitching
     if dfm_audit is not None:
         stdout_payload["dfm_audit"] = dfm_audit
+    if snapshots_manifest is not None:
+        stdout_payload["snapshots"] = snapshots_manifest
     print(dumps_strict_json(stdout_payload))
     return 0
 
@@ -665,6 +882,48 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_widen.set_defaults(func=_cmd_widen)
 
+    p_emi = sub.add_parser(
+        "emi-fix",
+        help="Plan obstacle-avoiding GND/return-net EMI stitching vias (+ optional Before/After & CLI ECO writeback)",
+    )
+    p_emi.add_argument("input", help="Input .eprj3/.epcb2/.epro2 or board_physics.json")
+    _add_sim_flags(p_emi)
+    p_emi.add_argument("--return-net", type=str, default=None, help="Return/GND net for stitching vias (auto-detected if omitted)")
+    p_emi.add_argument("--b-threshold-ratio", type=float, default=0.5, help="Magnetic hot-loop threshold ratio in (0, 1] (default: 0.5)")
+    p_emi.add_argument("--pitch", type=float, default=1.5, help="EMI stitching via pitch (mm, default: 1.5)")
+    p_emi.add_argument("--hole-mm", type=float, default=0.30, help="Via drill diameter (mm, default: 0.30)")
+    p_emi.add_argument("--via-mm", type=float, default=0.60, help="Via pad outer diameter (mm, default: 0.60)")
+    p_emi.add_argument("--clearance", type=float, default=0.25, help="All-layer foreign-net clearance (mm, default: 0.25)")
+    p_emi.add_argument("--board-edge-margin", type=float, default=0.5, help="Board/cutout edge margin (mm, default: 0.5)")
+    p_emi.add_argument("--max-vias", type=int, default=32, help="Maximum EMI stitching vias (default: 32)")
+    p_emi.add_argument(
+        "--eval-before-after",
+        action="store_true",
+        default=False,
+        help="Re-run coupled solver to quantify Before vs After |B|_max, split-gap |B|, T, and IR-Drop deltas",
+    )
+    p_emi.add_argument("-o", "--output", default=None, help="Optional output JSON path for EMI plan and comparison")
+    p_emi.add_argument("--writeback-dir", default=None, help="Optional isolated copy dir for CLI EMI via writeback")
+    p_emi.add_argument("--cli", default=None, help="CLI binary (default: $LCEDA_CLI_BIN or lceda-pro)")
+    p_emi.add_argument("--no-verify-reopen", action="store_true", help="Skip fresh-session reopen check")
+    p_emi.add_argument(
+        "--allow-existing-copy",
+        action="store_true",
+        default=False,
+        help="Allow ECO round-2+ update/clear in an existing managed copy directory",
+    )
+    p_emi.set_defaults(func=_cmd_emi_fix)
+
+    p_snap = sub.add_parser(
+        "snapshots",
+        help="Export offline high-res PNG multiphysics field snapshots + strict JSON highlights for multimodal AI",
+    )
+    p_snap.add_argument("input", help="Input .eprj3/.epcb2/.epro2 or board_physics.json")
+    _add_sim_flags(p_snap)
+    p_snap.add_argument("-o", "--out-dir", default="out_snapshots", help="Output directory for PNG snapshots & manifest")
+    p_snap.add_argument("--dpi", type=int, default=160, help="Output PNG resolution in DPI (default: 160)")
+    p_snap.set_defaults(func=_cmd_snapshots)
+
     p_wb = sub.add_parser("writeback", help="Write/replace planned vias into an isolated .eprj3 copy via CLI")
     p_wb.add_argument("source", help="Source .eprj3 project path")
     p_wb.add_argument("--plan", required=True, help="Plan JSON file produced by `optimize`")
@@ -696,6 +955,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=6.0,
         help="Maximum track width (mm) used by --widen-tracks (default: 6.0)",
     )
+    p_run.add_argument(
+        "--emi-stitching",
+        action="store_true",
+        default=False,
+        help="Enable 3-field ECO loop: plan obstacle-avoiding GND/return-net EMI stitching vias after thermal/track ECO",
+    )
+    p_run.add_argument("--emi-return-net", type=str, default=None, help="Return/GND net for --emi-stitching")
+    p_run.add_argument("--emi-pitch", type=float, default=1.5, help="EMI stitching via pitch (mm, default: 1.5)")
+    p_run.add_argument("--emi-max-vias", type=int, default=32, help="Max EMI stitching vias (default: 32)")
+    p_run.add_argument(
+        "--emi-board-edge-margin",
+        type=float,
+        default=0.5,
+        help="Board/cutout edge margin (mm) used by --emi-stitching (default: 0.5)",
+    )
+    p_run.add_argument(
+        "--export-snapshots",
+        action="store_true",
+        default=False,
+        help="Export offline high-res PNG physical field snapshots + before/after delta under <out-dir>/snapshots",
+    )
+    p_run.add_argument("--snapshots-dpi", type=int, default=160, help="PNG snapshot DPI for --export-snapshots (default: 160)")
     p_run.add_argument(
         "--dfm-audit",
         action="store_true",

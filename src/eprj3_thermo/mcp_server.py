@@ -1,6 +1,6 @@
 """Lightweight stdio MCP Server for eprj3-thermo (compatible with mcp 1.x and 2.x).
 
-Exposes 8 deterministic tools:
+Exposes 10 deterministic tools:
   1. parse_board_physics
   2. solve_electro_thermal_emi
   3. plan_and_writeback_vias
@@ -9,6 +9,8 @@ Exposes 8 deterministic tools:
   6. run_transient_thermal
   7. plan_trace_widening
   8. writeback_trace_widening
+  9. plan_and_writeback_emi_vias
+  10. render_multiphysics_snapshots
 """
 
 from __future__ import annotations
@@ -18,8 +20,10 @@ from typing import Any
 
 from eprj3_thermo.optimizer import (
     evaluate_before_after,
+    evaluate_emi_stitching_before_after,
     evaluate_trace_widening_before_after,
     generate_sweep_markdown,
+    plan_emi_stitching_vias,
     plan_thermal_vias,
 )
 from eprj3_thermo.optimizer import plan_trace_widening as _plan_trace_widening
@@ -32,6 +36,9 @@ from eprj3_thermo.report import (
     generate_sweep_html_report,
     generate_transient_html_report,
 )
+from eprj3_thermo.report import (
+    render_multiphysics_snapshots as _render_multiphysics_snapshots,
+)
 from eprj3_thermo.solver import get_default_sim_config as _default_sim_config
 from eprj3_thermo.solver import (
     infer_default_heat_sources,
@@ -39,7 +46,9 @@ from eprj3_thermo.solver import (
     run_transient_thermal_simulation,
 )
 from eprj3_thermo.writeback import (
+    EMI_MANIFEST_FILENAME,
     MANIFEST_FILENAME,
+    writeback_emi_vias,
     writeback_thermal_vias,
 )
 from eprj3_thermo.writeback import writeback_trace_widening as _writeback_trace_widening
@@ -479,6 +488,159 @@ def create_mcp_server() -> Any:
             cli_bin=cli_bin,
             allow_existing_copy=allow_existing_copy,
         )
+
+    @mcp.tool()
+    def plan_and_writeback_emi_vias(
+        input_path: str,
+        sim_config: dict[str, Any] | None = None,
+        return_net: str | None = None,
+        b_threshold_ratio: float = 0.5,
+        pitch_mm: float = 1.5,
+        hole_diameter_mm: float = 0.30,
+        via_diameter_mm: float = 0.60,
+        clearance_mm: float = 0.25,
+        board_edge_margin_mm: float = 0.5,
+        max_vias: int = 32,
+        evaluate_before_after: bool = True,
+        execute_writeback: bool = False,
+        output_copy_dir: str | None = None,
+        cli_bin: str | None = None,
+        verify_reopen: bool = True,
+        allow_existing_copy: bool = False,
+        temp_dependent_cu: bool = False,
+        cu_alpha_per_k: float = 0.00393,
+        nonlinear_convection: bool = False,
+        emissivity: float = 0.85,
+        auto_heat: bool = False,
+    ) -> dict[str, Any]:
+        """Plan obstacle-avoiding GND/return-net EMI stitching vias, quantify Before/After |B|_max drop, and optionally write back via CLI.
+
+        Args:
+            input_path: Path to an EasyEDA Pro project (.eprj3/.epcb2/.epro2) or board_physics.json.
+            sim_config: Optional simulation configuration dict (merged onto default parameters).
+            return_net: GND / return-path net for stitching vias (auto-detected if omitted).
+            b_threshold_ratio: Magnetic hot-loop threshold ratio in (0, 1] (default 0.5 for >=50% |B|_max).
+            pitch_mm: Center-to-center stitching via pitch (mm, default 1.5).
+            hole_diameter_mm: Via drill diameter (mm, default 0.30).
+            via_diameter_mm: Via pad outer diameter (mm, default 0.60).
+            clearance_mm: Minimum clearance to all-layer foreign copper, keepouts, drills, and slots (mm).
+            board_edge_margin_mm: Minimum clearance to board outline and internal cutouts (mm, default 0.5).
+            max_vias: Maximum number of planned EMI stitching vias (default 32).
+            evaluate_before_after: Re-run coupled solver to quantify |B|_max, split-gap |B|, T, and IR-Drop deltas.
+            execute_writeback: If True, execute idempotent CLI writeback via `.eprj3-thermo-emi-vias.json`.
+            output_copy_dir: Isolated output copy directory (required when execute_writeback=True).
+            cli_bin: Optional path to lceda-pro CLI binary.
+            verify_reopen: Re-open written copy in a fresh CLI session to verify persisted EMI vias.
+            allow_existing_copy: Allow ECO update/clear inside an existing managed copy directory.
+            temp_dependent_cu: Enable optional bidirectional electro-thermal sigma(T) iterations.
+            cu_alpha_per_k: Copper temperature coefficient of resistance at 20 C (1/K, default 0.00393).
+            nonlinear_convection: Enable temperature-dependent natural convection + Stefan-Boltzmann radiation.
+            emissivity: Surface hemispherical emissivity in [0, 1] when nonlinear_convection is enabled.
+            auto_heat: Heuristically infer 1-2 default heat sources when sim_config has no heat_sources.
+        """
+        from eprj3_thermo.cli import _compare_emi_results
+
+        bp = load_board_physics(input_path)
+        eff_cfg = _apply_coupling_overrides(
+            sim_config,
+            temp_dependent_cu=temp_dependent_cu,
+            cu_alpha_per_k=cu_alpha_per_k,
+            nonlinear_convection=nonlinear_convection,
+            emissivity=emissivity,
+            auto_heat=auto_heat,
+            board_data=bp,
+        )
+        before = run_coupled_simulation(bp, eff_cfg)
+        emi_plan = plan_emi_stitching_vias(
+            bp,
+            before,
+            return_net=return_net,
+            b_threshold_ratio=b_threshold_ratio,
+            pitch_mm=pitch_mm,
+            hole_diameter_mm=hole_diameter_mm,
+            via_diameter_mm=via_diameter_mm,
+            clearance_mm=clearance_mm,
+            board_edge_margin_mm=board_edge_margin_mm,
+            max_vias=max_vias,
+        )
+
+        should_emi_eco = bool(
+            execute_writeback
+            and output_copy_dir
+            and allow_existing_copy
+            and (Path(output_copy_dir) / EMI_MANIFEST_FILENAME).exists()
+        )
+        wb_result: dict[str, Any] | None = None
+        if execute_writeback and (emi_plan["planned_count"] > 0 or should_emi_eco):
+            if not output_copy_dir:
+                raise ValueError("output_copy_dir is required when execute_writeback=True")
+            wb_result = writeback_emi_vias(
+                source_project=input_path,
+                output_dir=output_copy_dir,
+                planned_vias=emi_plan["planned_vias"],
+                cli_bin=cli_bin,
+                verify_reopen=verify_reopen,
+                allow_existing_copy=allow_existing_copy,
+            )
+
+        comparison: dict[str, Any] | None = None
+        if evaluate_before_after:
+            if wb_result is not None and wb_result.get("status") in ("written", "cleared_empty"):
+                bp_after = load_board_physics(output_copy_dir)  # type: ignore[arg-type]
+                after = run_coupled_simulation(bp_after, eff_cfg)
+                comparison = _compare_emi_results(before, after, int(wb_result.get("created_count", 0)))
+            else:
+                comparison = evaluate_emi_stitching_before_after(
+                    bp, eff_cfg or {}, emi_plan, before_result=before
+                )["comparison"]
+
+        return {
+            "source_name": bp.get("source_name"),
+            "plan": emi_plan,
+            "comparison": comparison,
+            "writeback": wb_result,
+        }
+
+    @mcp.tool()
+    def render_multiphysics_snapshots(
+        input_path: str,
+        output_dir: str,
+        sim_config: dict[str, Any] | None = None,
+        dpi: int = 160,
+        temp_dependent_cu: bool = False,
+        cu_alpha_per_k: float = 0.00393,
+        nonlinear_convection: bool = False,
+        emissivity: float = 0.85,
+        auto_heat: bool = False,
+    ) -> dict[str, Any]:
+        """Export offline high-res PNG multiphysics snapshots (thermal, current density, near-field |B|) + JSON highlights.
+
+        Designed for multimodal AI agents (Vision + 2.5D Solver + Deterministic ECO) to inspect visual field maps
+        together with exact hotspot, bottleneck-track, and hot-loop coordinates before invoking ECO tools.
+
+        Args:
+            input_path: Path to an EasyEDA Pro project (.eprj3/.epcb2/.epro2) or board_physics.json.
+            output_dir: Directory where thermal_top.png, current_density.png, magnetic_b_field.png, and manifest are saved.
+            sim_config: Optional simulation configuration dict (merged onto default parameters).
+            dpi: Output PNG resolution in DPI (default 160).
+            temp_dependent_cu: Enable optional bidirectional electro-thermal sigma(T) iterations.
+            cu_alpha_per_k: Copper temperature coefficient of resistance at 20 C (1/K, default 0.00393).
+            nonlinear_convection: Enable temperature-dependent natural convection + Stefan-Boltzmann radiation.
+            emissivity: Surface hemispherical emissivity in [0, 1] when nonlinear_convection is enabled.
+            auto_heat: Heuristically infer 1-2 default heat sources when sim_config has no heat_sources.
+        """
+        bp = load_board_physics(input_path)
+        eff_cfg = _apply_coupling_overrides(
+            sim_config,
+            temp_dependent_cu=temp_dependent_cu,
+            cu_alpha_per_k=cu_alpha_per_k,
+            nonlinear_convection=nonlinear_convection,
+            emissivity=emissivity,
+            auto_heat=auto_heat,
+            board_data=bp,
+        )
+        res = run_coupled_simulation(bp, eff_cfg)
+        return _render_multiphysics_snapshots(bp, res, output_dir, dpi=dpi)
 
     return mcp
 
