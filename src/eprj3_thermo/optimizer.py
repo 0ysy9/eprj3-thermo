@@ -26,9 +26,11 @@ __all__ = [
     "analyze_dc_bottleneck_tracks",
     "audit_electrical_thermal_dfm",
     "evaluate_before_after",
+    "evaluate_emi_stitching_before_after",
     "evaluate_trace_widening_before_after",
     "generate_sweep_markdown",
     "ipc2221b_min_clearance_mm",
+    "plan_emi_stitching_vias",
     "plan_thermal_vias",
     "plan_trace_widening",
     "run_design_sweep",
@@ -1364,5 +1366,553 @@ def evaluate_trace_widening_before_after(
             "T_bot_before_c": round(t_bot_b, 2),
             "T_bot_after_c": round(t_bot_a, 2),
             "delta_T_bot_c": round(t_bot_a - t_bot_b, 2),
+        },
+    }
+
+
+def _detect_return_net(
+    board_data: dict[str, Any],
+    sim_result: CoupledSimulationResult,
+) -> str | None:
+    """Auto-detect the primary GND / return-path net for EMI stitching vias."""
+    for pn in sim_result.config.get("power_nets") or []:
+        if pn.get("return_net"):
+            return str(pn["return_net"])
+    for pn in sim_result.summary.get("power_nets") or []:
+        if pn.get("is_return_path") and pn.get("net"):
+            return str(pn["net"])
+    ref_net = (sim_result.summary.get("emi_split_plane") or {}).get("reference_net")
+    if ref_net:
+        return str(ref_net)
+    board_nets = [str(n) for n in (board_data.get("nets") or [])]
+    board_net_upper = {n.upper(): n for n in board_nets}
+    for cand in ("GND", "PGND", "AGND", "DGND", "SGND", "VSS", "0V"):
+        if cand in board_net_upper:
+            return board_net_upper[cand]
+    return None
+
+
+def _resample_bmag_to_sim_grid(sim_result: CoupledSimulationResult) -> np.ndarray:
+    """Nearest-neighbor resample observation-plane |B| (uT) onto the simulation grid (ny, nx)."""
+    grid = sim_result.grid
+    bmag = sim_result.Bmag_uT
+    if bmag is None or bmag.size == 0:
+        return np.zeros((grid.ny, grid.nx), dtype=np.float64)
+    obs_xs = np.asarray(sim_result.obs_xs_mm, dtype=np.float64)
+    obs_ys = np.asarray(sim_result.obs_ys_mm, dtype=np.float64)
+    ix_map = np.clip(np.searchsorted(obs_xs, grid.xs_mm), 0, len(obs_xs) - 1)
+    ix_prev = np.clip(ix_map - 1, 0, len(obs_xs) - 1)
+    ix_best = np.where(np.abs(obs_xs[ix_prev] - grid.xs_mm) < np.abs(obs_xs[ix_map] - grid.xs_mm), ix_prev, ix_map)
+    iy_map = np.clip(np.searchsorted(obs_ys, grid.ys_mm), 0, len(obs_ys) - 1)
+    iy_prev = np.clip(iy_map - 1, 0, len(obs_ys) - 1)
+    iy_best = np.where(np.abs(obs_ys[iy_prev] - grid.ys_mm) < np.abs(obs_ys[iy_map] - grid.ys_mm), iy_prev, iy_map)
+    out = bmag[np.ix_(iy_best, ix_best)].astype(np.float64, copy=True)
+    out[~np.isfinite(out)] = 0.0
+    return out
+
+
+def plan_emi_stitching_vias(
+    board_data: dict[str, Any],
+    sim_result: CoupledSimulationResult,
+    return_net: str | None = None,
+    b_threshold_ratio: float = 0.5,
+    pitch_mm: float = 1.5,
+    hole_diameter_mm: float = 0.30,
+    via_diameter_mm: float = 0.60,
+    clearance_mm: float = 0.25,
+    board_edge_margin_mm: float = 0.5,
+    max_vias: int = 32,
+) -> dict[str, Any]:
+    """Plan obstacle-avoiding GND/return-net EMI stitching vias along >=50% |B|_max hot loops and split-plane crossings.
+
+    Reuses all-layer padded EDT + exact vector-level clearance against all foreign copper,
+    keepouts, NPTH/PTH drills & slots, and board/cutout edges, plus Aluminum MCPCB safety guards.
+    """
+    _validate_via_plan_params(
+        pitch_mm=pitch_mm,
+        hole_diameter_mm=hole_diameter_mm,
+        via_diameter_mm=via_diameter_mm,
+        clearance_mm=clearance_mm,
+        board_edge_margin_mm=board_edge_margin_mm,
+        max_vias=max_vias,
+    )
+    if (
+        isinstance(b_threshold_ratio, bool)
+        or not isinstance(b_threshold_ratio, (int, float))
+        or not math.isfinite(float(b_threshold_ratio))
+        or not (0.0 < float(b_threshold_ratio) <= 1.0)
+    ):
+        raise ValueError(
+            f"Invalid planner parameter 'b_threshold_ratio': must be in (0, 1], got {b_threshold_ratio!r}"
+        )
+
+    mag_sum = sim_result.summary.get("magnetic_near_field") or {}
+    emi_sum = sim_result.summary.get("emi_split_plane") or {}
+    crossings = emi_sum.get("crossings") or []
+    b_max = float(mag_sum.get("peak_B_uT") or 0.0)
+    b_thresh = float(b_threshold_ratio) * b_max
+    base_coverage = {
+        "b_max_uT": round(b_max, 3),
+        "b_threshold_ratio": float(b_threshold_ratio),
+        "b_threshold_uT": round(b_thresh, 3),
+        "hot_loop_50pct_bbox_mm": mag_sum.get("hot_loop_50pct_bbox_mm"),
+        "split_crossings_detected": len(crossings),
+        "vias_in_split_bridge_band": 0,
+        "vias_on_multilayer_overlap": 0,
+        "covered_hot_loop_ratio": 0.0,
+    }
+
+    target_net = return_net if return_net is not None else _detect_return_net(board_data, sim_result)
+    substrate = str(sim_result.config.get("substrate", "fr4")).lower()
+    if substrate == "aluminum_mcpcb":
+        return {
+            "status": "skipped_mcpcb",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "skipped_reason": "aluminum_mcpcb_no_through_via",
+            "foreign_net_conflicts": 0,
+            "hot_loop_coverage": base_coverage,
+            "message": (
+                "单面铝基板（aluminum_mcpcb）禁止自动打导通 EMI 缝合穿孔，以防击穿绝缘层导致对铝基短路。"
+                "建议在顶层紧贴大电流走线布置共面地回流铜皮或缩短功率热环路面积。"
+            ),
+            "recommendations": [
+                "在顶层大电流走线两侧布置同层共面 GND 屏蔽/回流铜皮以缩小磁环路面积",
+                "缩短功率开关节点到输入去耦电容的环路周长，避免跨铜皮缝隙走线",
+            ],
+        }
+
+    grid = sim_result.grid
+    if grid.n_layers < 2:
+        return {
+            "status": "skipped_single_layer",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "skipped_reason": "single_layer_board",
+            "foreign_net_conflicts": 0,
+            "hot_loop_coverage": base_coverage,
+            "message": "单层板无跨层参考地平面，跳过 EMI 缝合地孔规划。",
+        }
+
+    if not target_net:
+        return {
+            "status": "skipped_no_return_net",
+            "substrate": substrate,
+            "target_net": None,
+            "planned_vias": [],
+            "planned_count": 0,
+            "skipped_reason": "no_return_net_found",
+            "foreign_net_conflicts": 0,
+            "hot_loop_coverage": base_coverage,
+            "message": "未能识别有效的 GND / 电流回流网络，跳过 EMI 缝合地孔规划。",
+        }
+
+    if b_max <= 1e-9 and not crossings:
+        return {
+            "status": "no_magnetic_hot_loop",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "skipped_reason": "negligible_b_field",
+            "foreign_net_conflicts": 0,
+            "hot_loop_coverage": base_coverage,
+            "message": "近场磁通密度接近零且未检出跨参考平面分割走线，无需追加 EMI 缝合地孔。",
+        }
+
+    # 1. Target return-net multi-layer masks & all-layer foreign obstacle mask
+    target_mask, _ = rasterize_net_mask(board_data, grid, target_net, supercover=False)
+    layer_count_mask = target_mask.sum(axis=0)
+    any_return_mask = layer_count_mask >= 1
+    multilayer_overlap_mask = layer_count_mask >= 2
+
+    if not np.any(any_return_mask):
+        return {
+            "status": "skipped_no_return_copper",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "skipped_reason": "no_return_net_copper",
+            "foreign_net_conflicts": 0,
+            "hot_loop_coverage": base_coverage,
+            "message": f"回流网络 {target_net} 在板上无可用铜皮区域，跳过 EMI 缝合地孔规划。",
+        }
+
+    foreign_3d = rasterize_foreign_net_mask(board_data, grid, target_net)
+    foreign_2d = np.any(foreign_3d, axis=0) | grid.keepout_via_mask
+
+    via_r = 0.5 * via_diameter_mm
+    req_foreign_mm = via_r + clearance_mm + 0.5 * grid.grid_mm
+    req_edge_mm = via_r + board_edge_margin_mm
+
+    if np.any(foreign_2d):
+        dist_foreign_mm = distance_transform_edt(~foreign_2d) * grid.grid_mm
+    else:
+        dist_foreign_mm = np.full((grid.ny, grid.nx), 1e6, dtype=np.float64)
+    padded_board = np.pad(grid.board_mask, 1, mode="constant", constant_values=False)
+    dist_edge_mm = np.maximum(
+        0.0,
+        (distance_transform_edt(padded_board)[1:-1, 1:-1] - 0.5) * grid.grid_mm,
+    )
+
+    safe_base = (
+        grid.board_mask
+        & any_return_mask
+        & (dist_foreign_mm >= req_foreign_mm)
+        & (dist_edge_mm >= req_edge_mm)
+        & (~foreign_2d)
+    )
+
+    # 2. Build magnetic hot-loop envelope mask & split-plane 1.0-2.5 mm bridge band mask
+    B_on_grid = _resample_bmag_to_sim_grid(sim_result)
+    hot_loop_mask = grid.board_mask & (B_on_grid >= b_thresh) if b_max > 1e-9 else np.zeros((grid.ny, grid.nx), dtype=bool)
+    if np.any(hot_loop_mask):
+        dist_to_hot_mm = distance_transform_edt(~hot_loop_mask) * grid.grid_mm
+        hot_loop_band = dist_to_hot_mm <= max(3.5, 2.0 * pitch_mm)
+    else:
+        dist_to_hot_mm = np.full((grid.ny, grid.nx), 1e6, dtype=np.float64)
+        hot_loop_band = np.zeros((grid.ny, grid.nx), dtype=bool)
+
+    split_bridge_band = np.zeros((grid.ny, grid.nx), dtype=bool)
+    dist_to_split_mm = np.full((grid.ny, grid.nx), 1e6, dtype=np.float64)
+    if crossings:
+        xg = grid.xs_mm[None, :]
+        yg = grid.ys_mm[:, None]
+        for cr in crossings:
+            cxy = cr.get("crossing_mm")
+            if not cxy or len(cxy) != 2:
+                continue
+            cx, cy = float(cxy[0]), float(cxy[1])
+            half_gap = 0.5 * float(cr.get("gap_length_mm") or 2.0)
+            d_cr = np.hypot(xg - cx, yg - cy)
+            dist_to_split_mm = np.minimum(dist_to_split_mm, d_cr)
+            # 1.0-2.5 mm bridging band on both sides of the split gap (measured from gap edge)
+            d_from_gap_edge = np.maximum(0.0, d_cr - half_gap)
+            split_bridge_band |= (d_cr >= max(0.8, half_gap - 0.2)) & (d_from_gap_edge <= 2.5)
+
+    emi_zone = split_bridge_band | hot_loop_band
+    safe_mask = safe_base & emi_zone
+
+    if not np.any(safe_mask):
+        return {
+            "status": "skipped_no_safe_space",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "skipped_reason": "no_safe_space",
+            "foreign_net_conflicts": 0,
+            "hot_loop_coverage": base_coverage,
+            "message": (
+                f"在 >= {int(round(b_threshold_ratio * 100))}% |B|_max 热环路与跨分割邻近区域内，"
+                f"网络 {target_net} 无满足全层 {clearance_mm:.2f} mm 避障与 {board_edge_margin_mm:.2f} mm 板边距的安全点位，已安全跳过。"
+            ),
+        }
+
+    existing_vias_xyr = [
+        (
+            float(v["center_mm"][0]),
+            float(v["center_mm"][1]),
+            0.5 * float(v.get("via_diameter_mm", 0.6)),
+        )
+        for v in board_data.get("vias", [])
+    ]
+
+    # 3. Prioritize: (1) multi-layer return overlap + split bridge band, (2) multi-layer overlap + hot-loop flank,
+    #    (3) split bridge band, (4) hot-loop flank; break ties by higher local |B| and closer proximity to hot loop/split.
+    def _cell_priority(iy: int, ix: int) -> tuple[int, float, float]:
+        ml = 1 if multilayer_overlap_mask[iy, ix] else 0
+        sp = 1 if split_bridge_band[iy, ix] else 0
+        tier = (2 * ml) + sp  # 3: ml+split, 2: ml+hotloop, 1: single+split, 0: single+hotloop
+        b_val = float(B_on_grid[iy, ix])
+        prox = -min(float(dist_to_hot_mm[iy, ix]), float(dist_to_split_mm[iy, ix]))
+        return (tier, b_val, prox)
+
+    ys_s, xs_s = np.nonzero(safe_mask)
+    safe_cells_scored = [
+        (_cell_priority(iy, ix), float(grid.xs_mm[ix]), float(grid.ys_mm[iy]), iy, ix)
+        for iy, ix in zip(ys_s.tolist(), xs_s.tolist())
+    ]
+    safe_cells_scored.sort(key=lambda item: item[0], reverse=True)
+
+    # Regular pitch lattice anchored at highest-priority safe point, plus greedy fallback over all safe cells
+    anchor_x = safe_cells_scored[0][1]
+    anchor_y = safe_cells_scored[0][2]
+    xmin_s, xmax_s = float(grid.xs_mm[xs_s].min()), float(grid.xs_mm[xs_s].max())
+    ymin_s, ymax_s = float(grid.ys_mm[ys_s].min()), float(grid.ys_mm[ys_s].max())
+    kx_lo = int(math.floor((xmin_s - anchor_x) / pitch_mm))
+    kx_hi = int(math.ceil((xmax_s - anchor_x) / pitch_mm))
+    ky_lo = int(math.floor((ymin_s - anchor_y) / pitch_mm))
+    ky_hi = int(math.ceil((ymax_s - anchor_y) / pitch_mm))
+
+    lattice_cands: list[tuple[tuple[int, float, float], float, float, int, int]] = []
+    for kx in range(kx_lo, kx_hi + 1):
+        cx = anchor_x + kx * pitch_mm
+        ix = int(round((cx - float(grid.xs_mm[0])) / grid.grid_mm))
+        if not (0 <= ix < grid.nx):
+            continue
+        for ky in range(ky_lo, ky_hi + 1):
+            cy = anchor_y + ky * pitch_mm
+            iy = int(round((cy - float(grid.ys_mm[0])) / grid.grid_mm))
+            if not (0 <= iy < grid.ny):
+                continue
+            if safe_mask[iy, ix]:
+                lattice_cands.append((_cell_priority(iy, ix), cx, cy, iy, ix))
+    lattice_cands.sort(key=lambda item: item[0], reverse=True)
+
+    planned: list[dict[str, Any]] = []
+    placed_xy: list[tuple[float, float]] = []
+    eff_min_spacing = max(pitch_mm * 0.92, via_diameter_mm + 0.15)
+    all_copper_ids = [int(c["layer_id"]) for c in board_data["copper_layers"]]
+
+    for cand_list in (lattice_cands, safe_cells_scored):
+        for _prio, vx, vy, iy, ix in cand_list:
+            if len(planned) >= max_vias:
+                break
+            if any(math.hypot(vx - ox, vy - oy) < eff_min_spacing for ox, oy in placed_xy):
+                continue
+            if any(
+                math.hypot(vx - ex, vy - ey) < max(eff_min_spacing * 0.9, via_r + ex_r + 0.15)
+                for ex, ey, ex_r in existing_vias_xyr
+            ):
+                continue
+            if not _vector_foreign_clearance_ok(
+                vx,
+                vy,
+                board_data,
+                target_net,
+                via_r,
+                clearance_mm,
+                board_edge_margin_mm=board_edge_margin_mm,
+            ):
+                continue
+            placed_xy.append((vx, vy))
+            planned.append(
+                {
+                    "net": target_net,
+                    "center_mm": [round(vx, 4), round(vy, 4)],
+                    "hole_diameter_mm": round(hole_diameter_mm, 4),
+                    "via_diameter_mm": round(via_diameter_mm, 4),
+                    "via_type": "NORMAL",
+                    "purpose": "emi_stitching",
+                    "layers": all_copper_ids,
+                    "multi_layer_return_overlap": bool(multilayer_overlap_mask[iy, ix]),
+                    "in_split_bridge_band": bool(split_bridge_band[iy, ix]),
+                    "local_B_uT": round(float(B_on_grid[iy, ix]), 2),
+                }
+            )
+
+    if not planned:
+        return {
+            "status": "skipped_no_safe_space",
+            "substrate": substrate,
+            "target_net": target_net,
+            "planned_vias": [],
+            "planned_count": 0,
+            "skipped_reason": "vector_clearance_blocked",
+            "foreign_net_conflicts": 0,
+            "hot_loop_coverage": base_coverage,
+            "message": f"经矢量级全层安全间距复核后，回流网络 {target_net} 热环路/跨分割邻近区无可放置 EMI 缝合地孔的安全点位，已安全跳过。",
+        }
+
+    conflicts = sum(
+        1
+        for v in planned
+        if not _vector_foreign_clearance_ok(
+            v["center_mm"][0],
+            v["center_mm"][1],
+            board_data,
+            target_net,
+            via_r,
+            clearance_mm,
+            board_edge_margin_mm=board_edge_margin_mm,
+        )
+    )
+
+    # Quantify fraction of >=50% |B|_max hot-loop cells covered within 2.5 * pitch_mm of a return-net stitching via
+    cov_ratio = 0.0
+    if np.any(hot_loop_mask):
+        hy_h, hx_h = np.nonzero(hot_loop_mask)
+        hxs = grid.xs_mm[hx_h]
+        hys = grid.ys_mm[hy_h]
+        all_ret_xy = list(placed_xy) + [
+            (float(v["center_mm"][0]), float(v["center_mm"][1]))
+            for v in board_data.get("vias", [])
+            if str(v.get("net") or "") == target_net
+        ]
+        cov_r2 = (max(2.5 * pitch_mm, 3.0)) ** 2
+        covered = np.zeros(len(hxs), dtype=bool)
+        for ox, oy in all_ret_xy:
+            covered |= ((hxs - ox) ** 2 + (hys - oy) ** 2) <= cov_r2
+        cov_ratio = round(float(covered.mean()), 4)
+
+    n_split = sum(1 for v in planned if v["in_split_bridge_band"])
+    n_ml = sum(1 for v in planned if v["multi_layer_return_overlap"])
+    hot_loop_coverage = {
+        **base_coverage,
+        "vias_in_split_bridge_band": n_split,
+        "vias_on_multilayer_overlap": n_ml,
+        "covered_hot_loop_ratio": cov_ratio,
+    }
+
+    return {
+        "status": "planned",
+        "substrate": substrate,
+        "target_net": target_net,
+        "pitch_mm": pitch_mm,
+        "hole_diameter_mm": hole_diameter_mm,
+        "via_diameter_mm": via_diameter_mm,
+        "clearance_mm": clearance_mm,
+        "board_edge_margin_mm": board_edge_margin_mm,
+        "planned_vias": planned,
+        "planned_count": len(planned),
+        "skipped_reason": None,
+        "foreign_net_conflicts": conflicts,
+        "hot_loop_coverage": hot_loop_coverage,
+        "message": (
+            f"在回流网络 {target_net} 磁热环路与跨分割邻近带规划了 {len(planned)} 颗避障 EMI 缝合地孔"
+            f"（其中 {n_ml} 颗位于多层回流铜皮重叠区、{n_split} 颗位于跨分割 1.0–2.5 mm 桥接带，"
+            f"热环路覆盖率 {cov_ratio * 100:.1f}%），全层异网冲突数 = {conflicts}。"
+        ),
+    }
+
+
+def _sample_bmag_at_crossings(sim: CoupledSimulationResult, crossings: list[dict[str, Any]]) -> float | None:
+    """Compute peak |B| (uT) directly above all recorded split-plane crossing coordinates."""
+    if not crossings or sim.Bmag_uT is None or sim.Bmag_uT.size == 0:
+        return None
+    obs_xs = np.asarray(sim.obs_xs_mm, dtype=np.float64)
+    obs_ys = np.asarray(sim.obs_ys_mm, dtype=np.float64)
+    vals: list[float] = []
+    for cr in crossings:
+        cxy = cr.get("crossing_mm")
+        if not cxy or len(cxy) != 2:
+            continue
+        ix = int(np.argmin(np.abs(obs_xs - float(cxy[0]))))
+        iy = int(np.argmin(np.abs(obs_ys - float(cxy[1]))))
+        val = float(sim.Bmag_uT[iy, ix])
+        if math.isfinite(val):
+            vals.append(val)
+    return round(max(vals), 3) if vals else None
+
+
+def evaluate_emi_stitching_before_after(
+    board_data: dict[str, Any],
+    sim_config: dict[str, Any],
+    emi_plan: dict[str, Any],
+    before_result: CoupledSimulationResult | None = None,
+) -> dict[str, Any]:
+    """Deep-copy board_data injecting planned EMI stitching vias, re-run coupled solver, and quantify |B|, T, and IR-Drop deltas."""
+    if before_result is None:
+        before_result = run_coupled_simulation(board_data, sim_config)
+    planned_vias = emi_plan.get("planned_vias") or []
+    crossings = (before_result.summary.get("emi_split_plane") or {}).get("crossings") or []
+
+    def _pick_pns(res: CoupledSimulationResult) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        pns = res.summary.get("power_nets") or []
+        prim = next((p for p in pns if not p.get("is_return_path")), pns[0] if pns else None)
+        ret = next((p for p in pns if p.get("is_return_path")), None)
+        return prim, ret
+
+    b_before = float(before_result.summary["magnetic_near_field"]["peak_B_uT"])
+    split_b_before = _sample_bmag_at_crossings(before_result, crossings)
+    t_top_b = float(before_result.summary["thermal"]["T_top_max_c"])
+    t_bot_b = float(before_result.summary["thermal"]["T_bot_max_c"])
+    prim_b, ret_b = _pick_pns(before_result)
+    ir_prim_b = float(prim_b["ir_drop_mv"]) if prim_b else None
+    ir_ret_b = float(ret_b["ir_drop_mv"]) if ret_b else None
+
+    if not planned_vias:
+        return {
+            "before": before_result,
+            "after": before_result,
+            "comparison": {
+                "emi_vias_added": 0,
+                "peak_B_before_uT": round(b_before, 3),
+                "peak_B_after_uT": round(b_before, 3),
+                "delta_peak_B_uT": 0.0,
+                "peak_B_reduction_pct": 0.0,
+                "split_crossings_B_before_uT": split_b_before,
+                "split_crossings_B_after_uT": split_b_before,
+                "delta_split_B_uT": 0.0 if split_b_before is not None else None,
+                "split_B_reduction_pct": 0.0 if split_b_before is not None else None,
+                "T_top_before_c": round(t_top_b, 2),
+                "T_top_after_c": round(t_top_b, 2),
+                "delta_T_top_c": 0.0,
+                "T_bot_before_c": round(t_bot_b, 2),
+                "T_bot_after_c": round(t_bot_b, 2),
+                "delta_T_bot_c": 0.0,
+                "primary_ir_drop_before_mv": round(ir_prim_b, 3) if ir_prim_b is not None else None,
+                "primary_ir_drop_after_mv": round(ir_prim_b, 3) if ir_prim_b is not None else None,
+                "delta_primary_ir_drop_mv": 0.0 if ir_prim_b is not None else None,
+                "return_ir_drop_before_mv": round(ir_ret_b, 3) if ir_ret_b is not None else None,
+                "return_ir_drop_after_mv": round(ir_ret_b, 3) if ir_ret_b is not None else None,
+                "delta_return_ir_drop_mv": 0.0 if ir_ret_b is not None else None,
+            },
+        }
+
+    bp_after = copy.deepcopy(board_data)
+    existing_vias = list(bp_after.get("vias") or [])
+    for idx, v in enumerate(planned_vias):
+        v_copy = copy.deepcopy(v)
+        v_copy.setdefault("id", f"emi_stitch_{idx + 1}")
+        existing_vias.append(v_copy)
+    bp_after["vias"] = existing_vias
+
+    after_result = run_coupled_simulation(bp_after, sim_config)
+    b_after = float(after_result.summary["magnetic_near_field"]["peak_B_uT"])
+    split_b_after = _sample_bmag_at_crossings(after_result, crossings)
+    t_top_a = float(after_result.summary["thermal"]["T_top_max_c"])
+    t_bot_a = float(after_result.summary["thermal"]["T_bot_max_c"])
+    prim_a, ret_a = _pick_pns(after_result)
+    ir_prim_a = float(prim_a["ir_drop_mv"]) if prim_a else None
+    ir_ret_a = float(ret_a["ir_drop_mv"]) if ret_a else None
+
+    b_red_pct = round(((b_before - b_after) / b_before) * 100.0, 2) if b_before > 1e-9 else 0.0
+    split_delta = (
+        round(split_b_after - split_b_before, 3)
+        if (split_b_before is not None and split_b_after is not None)
+        else None
+    )
+    split_red_pct = (
+        round(((split_b_before - split_b_after) / split_b_before) * 100.0, 2)
+        if (split_b_before is not None and split_b_after is not None and split_b_before > 1e-9)
+        else (0.0 if split_b_before is not None else None)
+    )
+
+    return {
+        "before": before_result,
+        "after": after_result,
+        "comparison": {
+            "emi_vias_added": len(planned_vias),
+            "peak_B_before_uT": round(b_before, 3),
+            "peak_B_after_uT": round(b_after, 3),
+            "delta_peak_B_uT": round(b_after - b_before, 3),
+            "peak_B_reduction_pct": b_red_pct,
+            "split_crossings_B_before_uT": split_b_before,
+            "split_crossings_B_after_uT": split_b_after,
+            "delta_split_B_uT": split_delta,
+            "split_B_reduction_pct": split_red_pct,
+            "T_top_before_c": round(t_top_b, 2),
+            "T_top_after_c": round(t_top_a, 2),
+            "delta_T_top_c": round(t_top_a - t_top_b, 2),
+            "T_bot_before_c": round(t_bot_b, 2),
+            "T_bot_after_c": round(t_bot_a, 2),
+            "delta_T_bot_c": round(t_bot_a - t_bot_b, 2),
+            "primary_ir_drop_before_mv": round(ir_prim_b, 3) if ir_prim_b is not None else None,
+            "primary_ir_drop_after_mv": round(ir_prim_a, 3) if ir_prim_a is not None else None,
+            "delta_primary_ir_drop_mv": round(ir_prim_a - ir_prim_b, 3)
+            if (ir_prim_b is not None and ir_prim_a is not None)
+            else None,
+            "return_ir_drop_before_mv": round(ir_ret_b, 3) if ir_ret_b is not None else None,
+            "return_ir_drop_after_mv": round(ir_ret_a, 3) if ir_ret_a is not None else None,
+            "delta_return_ir_drop_mv": round(ir_ret_a - ir_ret_b, 3)
+            if (ir_ret_b is not None and ir_ret_a is not None)
+            else None,
         },
     }

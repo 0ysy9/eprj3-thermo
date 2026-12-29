@@ -25,7 +25,8 @@ from eprj3_thermo.parser import MIL_TO_MM, MM_TO_MIL, parse_board_physics
 
 MANIFEST_FILENAME = ".eprj3-thermo-vias.json"
 TRACK_MANIFEST_FILENAME = ".eprj3-thermo-tracks.json"
-_ALL_MANAGED_MANIFESTS = (MANIFEST_FILENAME, TRACK_MANIFEST_FILENAME)
+EMI_MANIFEST_FILENAME = ".eprj3-thermo-emi-vias.json"
+_ALL_MANAGED_MANIFESTS = (MANIFEST_FILENAME, TRACK_MANIFEST_FILENAME, EMI_MANIFEST_FILENAME)
 
 
 def _run_cli(cli_bin: str, args: list[str], timeout: int = 120) -> dict[str, Any]:
@@ -340,25 +341,26 @@ return {
 """
 
 
-def writeback_thermal_vias(
+def _writeback_vias_with_manifest(
     source_project: Path | str,
     output_dir: Path | str,
     planned_vias: list[dict[str, Any]],
+    manifest_filename: str,
     cli_bin: str | None = None,
     verify_reopen: bool = True,
     allow_existing_copy: bool = False,
 ) -> dict[str, Any]:
-    """Write or ECO-replace planned thermal vias into an isolated .eprj3 copy via lceda-pro CLI."""
+    """Shared idempotent VIA ECO writeback engine parameterized by an independent manifest filename."""
     cli_bin = cli_bin or os.environ.get("LCEDA_CLI_BIN", "lceda-pro")
     out_dir, manifest_path = _prepare_isolated_copy_dir(
         source_project=source_project,
         output_dir=output_dir,
-        manifest_filename=MANIFEST_FILENAME,
+        manifest_filename=manifest_filename,
         allow_existing_copy=allow_existing_copy,
     )
     eprj3_file, epcb2_file = _find_eprj3_and_epcb2(out_dir)
 
-    # Load previous ECO manifest if present (enables clean delete-old / create-new replacement)
+    # Load previous ECO manifest if present (only deletes IDs owned by THIS manifest, leaving other ECO manifests intact)
     previous_manifest: dict[str, Any] = {}
     previous_ids: list[str] = []
     if manifest_path.exists():
@@ -386,6 +388,7 @@ def writeback_thermal_vias(
             "disk_via_count": len(_count_live_vias_on_disk(epcb2_file)),
             "verified_reopen": False,
             "residual_active_sessions": 0,
+            "manifest_file": manifest_filename,
             "manifest_round": int(previous_manifest.get("eco_round", 0)),
         }
 
@@ -480,8 +483,9 @@ def writeback_thermal_vias(
         # Re-parse written project offline to confirm contract integrity
         reparsed = parse_board_physics(eprj3_file)
 
+        status = "written" if cli_vias else "cleared_empty"
         return {
-            "status": "written",
+            "status": status,
             "project_name": eprj3_file.name,
             "cli_mode": cli_mode,
             "eco_round": eco_round,
@@ -496,7 +500,7 @@ def writeback_thermal_vias(
             "verified_reopen": bool(verify_reopen),
             "reopen_stats": reopen_stats,
             "residual_active_sessions": len(active_sessions),
-            "manifest_file": MANIFEST_FILENAME,
+            "manifest_file": manifest_filename,
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
     finally:
@@ -506,6 +510,46 @@ def writeback_thermal_vias(
                     _run_cli(cli_bin, ["session", "close", "--session", sid, "--destroy"])
                 except Exception:
                     pass
+
+
+def writeback_thermal_vias(
+    source_project: Path | str,
+    output_dir: Path | str,
+    planned_vias: list[dict[str, Any]],
+    cli_bin: str | None = None,
+    verify_reopen: bool = True,
+    allow_existing_copy: bool = False,
+) -> dict[str, Any]:
+    """Write or ECO-replace planned thermal vias into an isolated .eprj3 copy via lceda-pro CLI."""
+    return _writeback_vias_with_manifest(
+        source_project=source_project,
+        output_dir=output_dir,
+        planned_vias=planned_vias,
+        manifest_filename=MANIFEST_FILENAME,
+        cli_bin=cli_bin,
+        verify_reopen=verify_reopen,
+        allow_existing_copy=allow_existing_copy,
+    )
+
+
+def writeback_emi_vias(
+    source_project: Path | str,
+    output_dir: Path | str,
+    planned_vias: list[dict[str, Any]],
+    cli_bin: str | None = None,
+    verify_reopen: bool = True,
+    allow_existing_copy: bool = False,
+) -> dict[str, Any]:
+    """Write or ECO-replace planned EMI stitching/shielding GND vias via independent `.eprj3-thermo-emi-vias.json`."""
+    return _writeback_vias_with_manifest(
+        source_project=source_project,
+        output_dir=output_dir,
+        planned_vias=planned_vias,
+        manifest_filename=EMI_MANIFEST_FILENAME,
+        cli_bin=cli_bin,
+        verify_reopen=verify_reopen,
+        allow_existing_copy=allow_existing_copy,
+    )
 
 
 def writeback_trace_widening(
