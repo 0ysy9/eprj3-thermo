@@ -1835,3 +1835,619 @@ document.getElementById("sw-table-box").innerHTML = `<table>
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(html, encoding="utf-8")
     return html
+
+
+def _read_png_dimensions(path: Path) -> tuple[int, int]:
+    """Read (width, height) directly from a PNG IHDR chunk without extra dependencies."""
+    header = path.read_bytes()[:24]
+    if len(header) < 24 or header[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError(f"Generated file is not a valid PNG: {path.name}")
+    w = int.from_bytes(header[16:20], "big")
+    h = int.from_bytes(header[20:24], "big")
+    return w, h
+
+
+def _configure_matplotlib_backend() -> tuple[Any, bool]:
+    """Import matplotlib in non-interactive Agg mode and detect whether a CJK font is available."""
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    import matplotlib.font_manager as fm
+    import matplotlib.pyplot as plt
+
+    avail = {f.name for f in fm.fontManager.ttflist}
+    cjk_prefs = [
+        "Noto Sans CJK SC",
+        "Noto Serif CJK SC",
+        "Source Han Sans SC",
+        "WenQuanYi Micro Hei",
+        "SimHei",
+        "Microsoft YaHei",
+        "PingFang SC",
+    ]
+    chosen_cjk = [name for name in cjk_prefs if name in avail]
+    has_cjk = bool(chosen_cjk)
+    plt.rcParams["font.sans-serif"] = [*chosen_cjk, "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+    return plt, has_cjk
+
+
+def _draw_board_outline_and_cutouts(ax: Any, board_data: dict[str, Any]) -> None:
+    """Overlay board outline and layer-11 internal cutouts onto a matplotlib axis."""
+    board_info = board_data.get("board") or {}
+    outline = board_info.get("outline_mm") or []
+    if len(outline) >= 3:
+        xs = [float(p[0]) for p in outline] + [float(outline[0][0])]
+        ys = [float(p[1]) for p in outline] + [float(outline[0][1])]
+        ax.plot(xs, ys, color="#e2e8f0", linewidth=1.4, zorder=6)
+    for cutout in board_info.get("cutouts_mm") or []:
+        if len(cutout) >= 3:
+            xs = [float(p[0]) for p in cutout] + [float(cutout[0][0])]
+            ys = [float(p[1]) for p in cutout] + [float(cutout[0][1])]
+            ax.fill(xs, ys, facecolor="#090e1a", edgecolor="#f59e0b", linestyle="--", linewidth=1.2, zorder=7)
+
+
+def _grid_extent_mm(xs_mm: np.ndarray, ys_mm: np.ndarray) -> list[float]:
+    dx = float(xs_mm[1] - xs_mm[0]) if len(xs_mm) > 1 else 0.5
+    dy = float(ys_mm[1] - ys_mm[0]) if len(ys_mm) > 1 else 0.5
+    return [
+        float(xs_mm[0]) - 0.5 * dx,
+        float(xs_mm[-1]) + 0.5 * dx,
+        float(ys_mm[0]) - 0.5 * dy,
+        float(ys_mm[-1]) + 0.5 * dy,
+    ]
+
+
+def render_multiphysics_snapshots(
+    board_data: dict[str, Any],
+    sim_result: CoupledSimulationResult,
+    output_dir: Path | str,
+    after_result: CoupledSimulationResult | None = None,
+    *,
+    planned_vias: list[dict[str, Any]] | None = None,
+    emi_vias: list[dict[str, Any]] | None = None,
+    dpi: int = 160,
+) -> dict[str, Any]:
+    """Offline render high-resolution PNG multiphysics field snapshots + strict JSON manifest for multimodal AI agents.
+
+    Generates inside `output_dir`:
+      - `thermal_top.png`: Top-layer temperature field (°C) + peak hotspot callout + board/cutout contours.
+      - `current_density.png`: Active electrical layer |J| (A/mm²) + flow arrows + highlighted bottleneck tracks.
+      - `magnetic_b_field.png`: Near-field |B| (μT) + >=50% hot-loop contour + EMI split-plane crossing markers.
+      - `before_after_delta.png` (when `after_result` is supplied): Side-by-side ΔT_top (°C) and Δ|B| (μT) delta maps.
+      - `snapshots_manifest.json`: Strict RFC 8259 JSON summary linking PNG filenames to exact physical coordinates.
+    """
+    plt, has_cjk = _configure_matplotlib_backend()
+    from matplotlib.patches import Rectangle
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    s = sim_result.summary
+    th = s["thermal"]
+    bc = s["boundary_conditions"]
+    mag = s["magnetic_near_field"]
+    emi = s["emi_split_plane"]
+    advisories = s.get("dc_bottleneck_advisories") or []
+    pns = s.get("power_nets") or []
+    pn0 = next((p for p in pns if not p.get("is_return_path")), pns[0] if pns else None)
+
+    bbox = board_data["board"]["bbox_mm"]
+    aspect = max(0.45, min(2.4, float(bbox["width"]) / max(1e-6, float(bbox["height"]))))
+    fig_h = 4.9
+    fig_w = max(5.6, min(9.2, fig_h * aspect + 1.8))
+
+    grid_ext = _grid_extent_mm(sim_result.grid.xs_mm, sim_result.grid.ys_mm)
+    obs_ext = _grid_extent_mm(sim_result.obs_xs_mm, sim_result.obs_ys_mm)
+    pad_x = max(1.0, 0.04 * float(bbox["width"]))
+    pad_y = max(1.0, 0.04 * float(bbox["height"]))
+
+    def _style_axis(ax: Any, title: str, subtitle: str) -> None:
+        ax.set_facecolor("#090e1a")
+        ax.set_xlim(float(bbox["xmin"]) - pad_x, float(bbox["xmax"]) + pad_x)
+        ax.set_ylim(float(bbox["ymin"]) - pad_y, float(bbox["ymax"]) + pad_y)
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_xlabel("X (mm)", color="#cbd5e1", fontsize=9.5)
+        ax.set_ylabel("Y (mm)", color="#cbd5e1", fontsize=9.5)
+        ax.tick_params(colors="#94a3b8", labelsize=8.5)
+        for sp in ax.spines.values():
+            sp.set_color("#334155")
+        ax.set_title(f"{title}\n{subtitle}", color="#f8fafc", fontsize=10.5, pad=8)
+
+    images_meta: list[dict[str, Any]] = []
+
+    # ------------------------------------------------------------------
+    # 1. thermal_top.png
+    # ------------------------------------------------------------------
+    t_top = sim_result.T_grid[0].astype(np.float64, copy=True)
+    t_masked = np.ma.masked_invalid(t_top)
+    t_min = float(np.nanmin(t_top)) if np.any(np.isfinite(t_top)) else float(bc["t_amb_c"])
+    t_max = float(np.nanmax(t_top)) if np.any(np.isfinite(t_top)) else t_min + 1.0
+    if t_max <= t_min + 1e-6:
+        t_max = t_min + 1.0
+
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor="#0f172a")
+    im = ax.imshow(
+        t_masked,
+        origin="lower",
+        extent=grid_ext,
+        cmap="inferno",
+        vmin=t_min,
+        vmax=t_max,
+        interpolation="nearest",
+        zorder=2,
+    )
+    _draw_board_outline_and_cutouts(ax, board_data)
+    if planned_vias:
+        vx = [float(v["center_mm"][0]) for v in planned_vias]
+        vy = [float(v["center_mm"][1]) for v in planned_vias]
+        ax.scatter(
+            vx,
+            vy,
+            s=18,
+            facecolors="none",
+            edgecolors="#22c55e",
+            linewidths=1.1,
+            label=f"Thermal Vias ({len(planned_vias)})",
+            zorder=8,
+        )
+    hx, hy = float(th["top_hotspot_mm"][0]), float(th["top_hotspot_mm"][1])
+    ax.scatter([hx], [hy], marker="+", s=130, color="#ffffff", linewidths=2.0, zorder=9)
+    ax.annotate(
+        f"Hotspot {th['T_top_max_c']:.2f} °C\n({hx:.1f}, {hy:.1f}) mm",
+        xy=(hx, hy),
+        xytext=(8, 8),
+        textcoords="offset points",
+        color="#fef08a",
+        fontsize=8.5,
+        fontweight="bold",
+        bbox={"boxstyle": "round,pad=0.25", "facecolor": "#0f172a", "edgecolor": "#f59e0b", "alpha": 0.9},
+        zorder=10,
+    )
+    t_title = (
+        f"顶层温度场 ({s['source_name']}) · 峰值 {th['T_top_max_c']:.2f} °C"
+        if has_cjk
+        else f"Top Layer Temperature ({s['source_name']}) | Peak {th['T_top_max_c']:.2f} °C"
+    )
+    t_sub = (
+        f"substrate={s['substrate']} | grid={s['grid_mm']} mm | "
+        f"T_amb={bc['t_amb_c']} °C | h={bc['h_top_w_m2k']}/{bc['h_bot_w_m2k']} W/(m²·K) | P={th['total_power_in_w']:.2f} W"
+    )
+    _style_axis(ax, t_title, t_sub)
+    cb = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.03)
+    cb.set_label("Temperature (°C)", color="#cbd5e1", fontsize=9)
+    cb.ax.tick_params(colors="#94a3b8", labelsize=8.5)
+    if planned_vias:
+        leg = ax.legend(loc="lower right", borderaxespad=1.0, framealpha=0.92, fontsize=8, facecolor="#1e293b", edgecolor="#334155", labelcolor="#e2e8f0")
+        leg.set_zorder(12)
+    fig.tight_layout()
+    p_th = out_dir / "thermal_top.png"
+    fig.savefig(p_th, dpi=dpi, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    w_px, h_px = _read_png_dimensions(p_th)
+    images_meta.append(
+        {
+            "kind": "thermal_top",
+            "filename": p_th.name,
+            "width_px": w_px,
+            "height_px": h_px,
+            "size_bytes": p_th.stat().st_size,
+            "title": t_title,
+        }
+    )
+
+    # ------------------------------------------------------------------
+    # 2. current_density.png
+    # ------------------------------------------------------------------
+    ir_idx = _select_ir_layer_index(sim_result)
+    ir_layer_name = sim_result.grid.copper_layers[ir_idx]["name"]
+    j_layer = sim_result.J_vol_amm2[ir_idx].astype(np.float64, copy=True)
+    active_j = np.isfinite(j_layer) & (j_layer > 1e-6)
+    if sim_result.V_grid is not None:
+        active_j |= np.isfinite(sim_result.V_grid[ir_idx])
+    j_plot = np.where(active_j, j_layer, np.nan)
+    j_masked = np.ma.masked_invalid(j_plot)
+    j_max = float(np.nanmax(j_plot)) if np.any(np.isfinite(j_plot)) else 1.0
+    if j_max <= 1e-6:
+        j_max = 1.0
+
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor="#0f172a")
+    im = ax.imshow(
+        j_masked,
+        origin="lower",
+        extent=grid_ext,
+        cmap="turbo",
+        vmin=0.0,
+        vmax=j_max,
+        interpolation="nearest",
+        zorder=2,
+    )
+    _draw_board_outline_and_cutouts(ax, board_data)
+
+    quiver_pts = _build_quiver_samples(sim_result, layer_idx=ir_idx, max_arrows=160)
+    if quiver_pts:
+        qx = [q[0] for q in quiver_pts]
+        qy = [q[1] for q in quiver_pts]
+        qu = [q[2] for q in quiver_pts]
+        qv = [q[3] for q in quiver_pts]
+        ax.quiver(
+            qx,
+            qy,
+            qu,
+            qv,
+            color="#ffffff",
+            alpha=0.88,
+            scale=14.0,
+            width=0.0045,
+            headwidth=4.0,
+            zorder=8,
+        )
+
+    track_by_id = {str(t.get("id", "")): t for t in (board_data.get("tracks") or [])}
+    highlighted_any = False
+    for adv in advisories:
+        tid = str(adv.get("track_id") or "")
+        trk = track_by_id.get(tid)
+        if trk and len(trk.get("points_mm") or []) >= 2:
+            pts = trk["points_mm"]
+            ax.plot(
+                [float(p[0]) for p in pts],
+                [float(p[1]) for p in pts],
+                color="#38bdf8",
+                linewidth=3.2,
+                linestyle="-",
+                label="Bottleneck Track" if not highlighted_any else None,
+                zorder=8,
+            )
+            highlighted_any = True
+
+    if pn0 and pn0.get("bottleneck_mm"):
+        bx, by = float(pn0["bottleneck_mm"][0]), float(pn0["bottleneck_mm"][1])
+        ax.scatter([bx], [by], s=140, facecolors="none", edgecolors="#fde047", linewidths=2.0, zorder=9)
+        adv_note = ""
+        if advisories and advisories[0].get("recommended_width_mm"):
+            adv_note = f"\nWiden {advisories[0]['current_width_mm']}→{advisories[0]['recommended_width_mm']} mm"
+        ax.annotate(
+            f"Bottleneck {pn0['j_peak_amm2']:.1f} A/mm²\nIR={pn0['ir_drop_mv']:.2f} mV{adv_note}",
+            xy=(bx, by),
+            xytext=(8, -26),
+            textcoords="offset points",
+            color="#fef08a",
+            fontsize=8.3,
+            fontweight="bold",
+            bbox={"boxstyle": "round,pad=0.25", "facecolor": "#0f172a", "edgecolor": "#fde047", "alpha": 0.9},
+            zorder=10,
+        )
+
+    j_title = (
+        f"直流电流密度 |J| 与瓶颈走线 ({ir_layer_name})"
+        if has_cjk
+        else f"DC Current Density |J| & Bottlenecks ({ir_layer_name})"
+    )
+    j_sub = (
+        f"net={pn0['net']} ({pn0['current_a']} A) | IR-Drop={pn0['ir_drop_mv']:.2f} mV | J_peak={pn0['j_peak_amm2']:.1f} A/mm²"
+        if pn0
+        else f"layer={ir_layer_name} | no configured power nets"
+    )
+    _style_axis(ax, j_title, j_sub)
+    cb = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.03)
+    cb.set_label("|J| (A/mm²)", color="#cbd5e1", fontsize=9)
+    cb.ax.tick_params(colors="#94a3b8", labelsize=8.5)
+    if highlighted_any:
+        leg = ax.legend(loc="lower right", borderaxespad=1.0, framealpha=0.92, fontsize=8, facecolor="#1e293b", edgecolor="#334155", labelcolor="#e2e8f0")
+        leg.set_zorder(12)
+    fig.tight_layout()
+    p_j = out_dir / "current_density.png"
+    fig.savefig(p_j, dpi=dpi, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    w_px, h_px = _read_png_dimensions(p_j)
+    images_meta.append(
+        {
+            "kind": "current_density",
+            "filename": p_j.name,
+            "width_px": w_px,
+            "height_px": h_px,
+            "size_bytes": p_j.stat().st_size,
+            "title": j_title,
+        }
+    )
+
+    # ------------------------------------------------------------------
+    # 3. magnetic_b_field.png
+    # ------------------------------------------------------------------
+    bmag = sim_result.Bmag_uT.astype(np.float64, copy=True)
+    b_max = float(np.nanmax(bmag)) if np.any(np.isfinite(bmag)) else 0.0
+    b_vmax = b_max if b_max > 1e-6 else 1.0
+
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor="#0f172a")
+    im = ax.imshow(
+        np.ma.masked_invalid(bmag),
+        origin="lower",
+        extent=obs_ext,
+        cmap="viridis",
+        vmin=0.0,
+        vmax=b_vmax,
+        interpolation="bilinear",
+        zorder=2,
+    )
+    _draw_board_outline_and_cutouts(ax, board_data)
+
+    if b_max > 1e-6 and len(sim_result.obs_xs_mm) >= 2 and len(sim_result.obs_ys_mm) >= 2:
+        ax.contour(
+            sim_result.obs_xs_mm,
+            sim_result.obs_ys_mm,
+            np.nan_to_num(bmag, nan=0.0),
+            levels=[0.5 * b_max],
+            colors=["#f43f5e"],
+            linewidths=[1.8],
+            linestyles=["--"],
+            zorder=7,
+        )
+    hl = mag.get("hot_loop_50pct_bbox_mm")
+    if hl and len(hl) == 4:
+        ax.add_patch(
+            Rectangle(
+                (float(hl[0]), float(hl[1])),
+                float(hl[2]) - float(hl[0]),
+                float(hl[3]) - float(hl[1]),
+                fill=False,
+                edgecolor="#fb7185",
+                linestyle=":",
+                linewidth=1.3,
+                label=">=50% |B| Hot Loop",
+                zorder=7,
+            )
+        )
+
+    crossings = emi.get("crossings") or []
+    if crossings:
+        cx_l = [float(c["crossing_mm"][0]) for c in crossings[:15]]
+        cy_l = [float(c["crossing_mm"][1]) for c in crossings[:15]]
+        ax.scatter(
+            cx_l,
+            cy_l,
+            marker="X",
+            s=85,
+            color="#f97316",
+            edgecolors="#ffffff",
+            linewidths=0.8,
+            label=f"Split Crossings ({len(crossings)})",
+            zorder=9,
+        )
+        c0 = crossings[0]
+        ax.annotate(
+            f"Split Gap {c0['gap_length_mm']} mm",
+            xy=(float(c0["crossing_mm"][0]), float(c0["crossing_mm"][1])),
+            xytext=(8, -18),
+            textcoords="offset points",
+            color="#fed7aa",
+            fontsize=8.2,
+            fontweight="bold",
+            bbox={"boxstyle": "round,pad=0.22", "facecolor": "#0f172a", "edgecolor": "#f97316", "alpha": 0.9},
+            zorder=10,
+        )
+
+    if emi_vias:
+        ex = [float(v["center_mm"][0]) for v in emi_vias]
+        ey = [float(v["center_mm"][1]) for v in emi_vias]
+        ax.scatter(
+            ex,
+            ey,
+            marker="D",
+            s=22,
+            facecolors="#22d3ee",
+            edgecolors="#0f172a",
+            linewidths=0.6,
+            label=f"EMI Vias ({len(emi_vias)})",
+            zorder=9,
+        )
+
+    pkx, pky = float(mag["peak_B_mm"][0]), float(mag["peak_B_mm"][1])
+    ax.scatter([pkx], [pky], s=110, facecolors="none", edgecolors="#ffffff", linewidths=1.8, zorder=9)
+    ax.annotate(
+        f"Peak |B| {mag['peak_B_uT']:.2f} μT\n({pkx:.1f}, {pky:.1f}) mm",
+        xy=(pkx, pky),
+        xytext=(8, 8),
+        textcoords="offset points",
+        color="#f8fafc",
+        fontsize=8.3,
+        fontweight="bold",
+        bbox={"boxstyle": "round,pad=0.25", "facecolor": "#0f172a", "edgecolor": "#38bdf8", "alpha": 0.9},
+        zorder=10,
+    )
+
+    b_title = (
+        f"准静态近场磁通密度 |B| (z={mag['z_mm']} mm) · 峰值 {mag['peak_B_uT']:.2f} μT"
+        if has_cjk
+        else f"Quasi-Static Near-Field |B| (z={mag['z_mm']} mm) | Peak {mag['peak_B_uT']:.2f} μT"
+    )
+    b_sub = (
+        f"obs_grid={s['b_field_grid_mm']} mm | 50% contour={0.5 * b_max:.1f} μT | "
+        f"split_crossings={emi.get('crossing_count', 0)} (ref={emi.get('reference_net') or 'auto'})"
+    )
+    _style_axis(ax, b_title, b_sub)
+    cb = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.03)
+    cb.set_label("|B| (μT)", color="#cbd5e1", fontsize=9)
+    cb.ax.tick_params(colors="#94a3b8", labelsize=8.5)
+    if hl or crossings or emi_vias:
+        leg = ax.legend(loc="lower right", borderaxespad=1.0, framealpha=0.92, fontsize=7.8, facecolor="#1e293b", edgecolor="#334155", labelcolor="#e2e8f0")
+        leg.set_zorder(12)
+    fig.tight_layout()
+    p_b = out_dir / "magnetic_b_field.png"
+    fig.savefig(p_b, dpi=dpi, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    w_px, h_px = _read_png_dimensions(p_b)
+    images_meta.append(
+        {
+            "kind": "magnetic_b_field",
+            "filename": p_b.name,
+            "width_px": w_px,
+            "height_px": h_px,
+            "size_bytes": p_b.stat().st_size,
+            "title": b_title,
+        }
+    )
+
+    # ------------------------------------------------------------------
+    # 4. Optional before_after_delta.png (ΔT_top & Δ|B|)
+    # ------------------------------------------------------------------
+    delta_highlights: dict[str, Any] | None = None
+    if after_result is not None:
+        sa = after_result.summary
+        dt_grid = (
+            after_result.T_grid[0] - sim_result.T_grid[0]
+            if after_result.T_grid[0].shape == sim_result.T_grid[0].shape
+            else np.zeros_like(sim_result.T_grid[0])
+        )
+        db_grid = (
+            after_result.Bmag_uT - sim_result.Bmag_uT
+            if after_result.Bmag_uT.shape == sim_result.Bmag_uT.shape
+            else np.zeros_like(sim_result.Bmag_uT)
+        )
+        dt_lim = max(1.0, float(np.nanmax(np.abs(dt_grid))) if np.any(np.isfinite(dt_grid)) else 1.0)
+        db_lim = max(1.0, float(np.nanmax(np.abs(db_grid))) if np.any(np.isfinite(db_grid)) else 1.0)
+
+        t_b_pk = float(th["T_top_max_c"])
+        t_a_pk = float(sa["thermal"]["T_top_max_c"])
+        b_b_pk = float(mag["peak_B_uT"])
+        b_a_pk = float(sa["magnetic_near_field"]["peak_B_uT"])
+        b_red_pct = round(((b_b_pk - b_a_pk) / b_b_pk) * 100.0, 2) if b_b_pk > 1e-9 else 0.0
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(min(14.0, fig_w * 1.9), fig_h), facecolor="#0f172a")
+        im1 = ax1.imshow(
+            np.ma.masked_invalid(dt_grid),
+            origin="lower",
+            extent=grid_ext,
+            cmap="coolwarm",
+            vmin=-dt_lim,
+            vmax=dt_lim,
+            interpolation="nearest",
+            zorder=2,
+        )
+        _draw_board_outline_and_cutouts(ax1, board_data)
+        if planned_vias:
+            ax1.scatter(
+                [float(v["center_mm"][0]) for v in planned_vias],
+                [float(v["center_mm"][1]) for v in planned_vias],
+                s=16,
+                facecolors="none",
+                edgecolors="#22c55e",
+                linewidths=1.0,
+                zorder=8,
+            )
+        t_d_title = (
+            f"优化前后温差 ΔT_top ({t_b_pk:.2f} → {t_a_pk:.2f} °C)"
+            if has_cjk
+            else f"Temperature Delta ΔT_top ({t_b_pk:.2f} -> {t_a_pk:.2f} °C)"
+        )
+        _style_axis(ax1, t_d_title, f"Peak ΔT = {t_a_pk - t_b_pk:+.2f} °C (blue = cooler)")
+        cb1 = fig.colorbar(im1, ax=ax1, fraction=0.045, pad=0.03)
+        cb1.set_label("ΔT (°C)", color="#cbd5e1", fontsize=9)
+        cb1.ax.tick_params(colors="#94a3b8", labelsize=8.5)
+
+        im2 = ax2.imshow(
+            np.ma.masked_invalid(db_grid),
+            origin="lower",
+            extent=obs_ext,
+            cmap="coolwarm",
+            vmin=-db_lim,
+            vmax=db_lim,
+            interpolation="bilinear",
+            zorder=2,
+        )
+        _draw_board_outline_and_cutouts(ax2, board_data)
+        if emi_vias:
+            ax2.scatter(
+                [float(v["center_mm"][0]) for v in emi_vias],
+                [float(v["center_mm"][1]) for v in emi_vias],
+                marker="D",
+                s=18,
+                facecolors="#22d3ee",
+                edgecolors="#0f172a",
+                linewidths=0.6,
+                zorder=8,
+            )
+        b_d_title = (
+            f"优化前后磁场差 Δ|B| ({b_b_pk:.2f} → {b_a_pk:.2f} μT)"
+            if has_cjk
+            else f"Magnetic Delta Δ|B| ({b_b_pk:.2f} -> {b_a_pk:.2f} μT)"
+        )
+        b_pct_signed = -b_red_pct if abs(b_red_pct) > 1e-6 else 0.0
+        _style_axis(ax2, b_d_title, f"Peak Δ|B| = {b_a_pk - b_b_pk:+.2f} μT ({b_pct_signed:+.1f}%, blue = lower)")
+        cb2 = fig.colorbar(im2, ax=ax2, fraction=0.045, pad=0.03)
+        cb2.set_label("Δ|B| (μT)", color="#cbd5e1", fontsize=9)
+        cb2.ax.tick_params(colors="#94a3b8", labelsize=8.5)
+
+        fig.tight_layout()
+        p_delta = out_dir / "before_after_delta.png"
+        fig.savefig(p_delta, dpi=dpi, facecolor=fig.get_facecolor())
+        plt.close(fig)
+        w_px, h_px = _read_png_dimensions(p_delta)
+        images_meta.append(
+            {
+                "kind": "before_after_delta",
+                "filename": p_delta.name,
+                "width_px": w_px,
+                "height_px": h_px,
+                "size_bytes": p_delta.stat().st_size,
+                "title": f"{t_d_title} / {b_d_title}",
+            }
+        )
+        delta_highlights = {
+            "T_top_before_c": round(t_b_pk, 2),
+            "T_top_after_c": round(t_a_pk, 2),
+            "delta_T_top_c": round(t_a_pk - t_b_pk, 2),
+            "peak_B_before_uT": round(b_b_pk, 3),
+            "peak_B_after_uT": round(b_a_pk, 3),
+            "delta_peak_B_uT": round(b_a_pk - b_b_pk, 3),
+            "peak_B_reduction_pct": b_red_pct,
+        }
+
+    manifest = _sanitize_json_numbers(
+        {
+            "schema_version": "1.0.0",
+            "source_name": s["source_name"],
+            "substrate": s["substrate"],
+            "grid_mm": s["grid_mm"],
+            "b_field_grid_mm": s["b_field_grid_mm"],
+            "z_obs_mm": mag["z_mm"],
+            "images": images_meta,
+            "manifest_file": "snapshots_manifest.json",
+            "physics_highlights": {
+                "thermal": {
+                    "T_top_max_c": th["T_top_max_c"],
+                    "T_bot_max_c": th["T_bot_max_c"],
+                    "top_hotspot_mm": th["top_hotspot_mm"],
+                    "bot_hotspot_mm": th["bot_hotspot_mm"],
+                    "total_power_in_w": th["total_power_in_w"],
+                },
+                "electrical": {
+                    "ir_layer": ir_layer_name,
+                    "power_nets": [
+                        {
+                            "net": p["net"],
+                            "current_a": p["current_a"],
+                            "ir_drop_mv": p["ir_drop_mv"],
+                            "j_peak_amm2": p["j_peak_amm2"],
+                            "bottleneck_mm": p["bottleneck_mm"],
+                            "bottleneck_layer": p["bottleneck_layer"],
+                        }
+                        for p in pns
+                    ],
+                    "dc_bottleneck_advisories": advisories,
+                },
+                "magnetic_emi": {
+                    "z_mm": mag["z_mm"],
+                    "peak_B_uT": mag["peak_B_uT"],
+                    "peak_B_mm": mag["peak_B_mm"],
+                    "hot_loop_50pct_bbox_mm": mag.get("hot_loop_50pct_bbox_mm"),
+                    "reference_net": emi.get("reference_net"),
+                    "crossing_count": emi.get("crossing_count", 0),
+                    "emi_split_crossings": crossings[:20],
+                },
+                "before_after_delta": delta_highlights,
+            },
+        }
+    )
+    (out_dir / "snapshots_manifest.json").write_text(dumps_strict_json(manifest), encoding="utf-8")
+    return manifest
