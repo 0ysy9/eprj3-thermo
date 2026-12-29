@@ -1,8 +1,8 @@
 # eprj3-thermo
 
-> 面向嘉立创 EDA 专业版（`.eprj3` / `.epro2` / `.epcb2`）的 **2.5D 稀疏矩阵有限体积（FVM）电—热耦合求解 + 准静态近场磁通密度（Biot–Savart）分布 + 全层避障散热过孔 CLI 幂等回写闭环工具**。
+> 面向嘉立创 EDA 专业版（`.eprj3` / `.epro2` / `.epcb2`）的 **2.5D 稀疏矩阵有限体积（FVM）电—热耦合求解 + 准静态近场磁通密度（Biot–Savart）分布 + 多模态物理场高清快照 + 「散热过孔 / 走线加宽 / EMI 缝合地孔」三场全闭环 CLI 幂等回写工具**。
 
-**参赛赛道**：工具生态赛道 · `#嘉立创EDA AI生态热身赛`
+**参赛赛道**：**AI Agent 赛道（Agent / Skill / Workflow）** · `#嘉立创EDA AI生态热身赛`
 
 ![Case 1 多物理场仿真与优化预览](docs/images/case1_multiphysics_preview.png)
 
@@ -33,14 +33,16 @@
    - **2.5D 稳态热场**：叠加器件功耗与焦耳热，计入普通过孔（`vias_applied`）与跨层 PTH 焊盘铜筒（`pth_barrels_applied`）垂直导热，支持 `fr4` 与 `aluminum_mcpcb`，能量守恒相对误差 $< 10^{-11}$。
    - **解耦准静态 Biot–Savart 近场磁**：电流求解网格与磁场观测网格独立配置（如电流 `0.25 mm`、磁观测 `0.50 mm`），兼顾精度与速度。
    - **EMI 跨参考平面分割检查**：自动识别走线跨越相邻参考平面缝隙的坐标与缝长。
-3. **避障规划与热+电双闭环 CLI 幂等回写层（`optimizer` + `writeback` + `dfm`）**：
+3. **避障规划与电—热—磁三场全闭环 CLI 幂等回写层（`optimizer` + `writeback` + `dfm`）**：
    - **散热过孔避障规划**：使用 `scipy.ndimage.distance_transform_edt`（四周补零）对全层异网铜皮、禁布区、金属化/非金属化圆孔及槽孔与板边/内孔计算安全距离，并做矢量级二次复核，确保零异网短路；空间不足时安全跳过并告警。
    - **瓶颈走线安全避障加宽（`widen` / `run --widen-tracks`）**：`plan_trace_widening()` 仅对 `LINE` 图元执行 `<= 0.10 mm` 加密采样 + 解析线段到过孔/槽孔/异网走线精确避障（支持同批多线互避让 working widths，自动跳过 `ARC`），支持离线前后电热量化对比（`evaluate_trace_widening_before_after()`，案例 1 单独加宽 `PWR_DRAIN` `1.00 → 4.08 mm` 压降 `47.06 → 36.17 mV`、顶层峰值 `194.01 → 180.82 °C`；联合 25 颗散热过孔 + 走线加宽三阶段闭环 `194.01 → 155.83 → 150.89 °C`，总温降 **`-43.12 °C`**、峰值电流密度 `142.86 → 75.23 A/mm²`）。
-   - **隔离副本幂等 ECO 写回与回滚**：`writeback_thermal_vias()`（`.eprj3-thermo-vias.json`）与 `writeback_trace_widening()`（`.eprj3-thermo-tracks.json`，支持多轮 ECO 删减走线自动还原 `original_width_mm` 及空清单 `restored_empty` 完整回滚）均严格拦截跨目录非受管误改并确保残留活动会话为 `0`，且可在同一副本内顺序执行「过孔 + 走线」联合写回。
+   - **磁场 / EMI 避障缝合地孔（`emi-fix` / `run --emi-stitching`）**：`plan_emi_stitching_vias()` 沿 `>= 50% |B|_max` 磁热环路包络与跨参考平面分割槽两侧 `1.0–2.5 mm` 桥接带优先在回流网多层铜皮重叠区布孔（复用全层 EDT + 矢量级避障及铝基板 `skipped_mcpcb` 自动拦截，保证 0 异网短路）；4 层跨分割测试板实测 `evaluate_emi_stitching_before_after()` 将全局峰值 $|\mathbf{B}|_{\max}$ 由 `492.44 → 348.03 μT`（**`-29.33%`**）、跨分割缝上方 $|\mathbf{B}|$ 由 `429.76 → 335.48 μT`（**`-21.94%`**），回流压降同步降低 `-58.9%`。
+   - **三独立清单隔离副本幂等 ECO 写回与回滚**：`writeback_thermal_vias()`（`.eprj3-thermo-vias.json`）、`writeback_trace_widening()`（`.eprj3-thermo-tracks.json`，支持删减走线自动还原 `original_width_mm` 与空清单 `restored_empty`）与 `writeback_emi_vias()`（`.eprj3-thermo-emi-vias.json`，支持独立清空旧 EMI 地孔）可在同一隔离副本内顺序执行、互不覆盖，严格拦截跨目录非受管误改并确保残留活动会话为 `0`。
    - **可选 IPC-2152 / IPC-2221B 电气-热 DFM 合规审计（`--dfm-audit`）**：基于 `audit_electrical_thermal_dfm()` 纯离线检查超温热点、载流瓶颈、按异网压差动态查表（IPC-2221B Table 6-1 `B1`/`B2`/`B4`）的电气间隙与板边/开孔净距、以及过孔/PTH 最小焊环与孔壁间距，输出 `0–100` 评分与可执行修复建议。
-4. **单文件交互式 HTML 报告与 MCP Server（`report` + `cli` + `mcp_server`）**：
-   - `thermal_emi_report.html`、`transient_report.html` 与 `sweep_report.html` 及全部 CLI/MCP JSON 输出均严格遵循 RFC 8259（`allow_nan=False`，零外部 CDN），支持多物理场热力图、**优化前 / 优化后对比滑块**、联合 ECO 三阶段表、DFM 合规审计面板、瞬态温升曲线与四方案内联 SVG 选型对比图。
-   - stdio MCP Server 同时兼容 `mcp 1.x` 与 `mcp 2.x`，暴露 **8 个确定性工具**。
+4. **多模态高清 PNG 快照、单文件交互式 HTML 报告与 10 工具 MCP Server（`report` + `cli` + `mcp_server`）**：
+   - **多模态物理场快照导出（`snapshots` / `run --export-snapshots`）**：`render_multiphysics_snapshots()` 纯离线（`matplotlib Agg`，零外网/CDN）导出 `thermal_top.png`、`current_density.png`、`magnetic_b_field.png` 及优化前后 `before_after_delta.png` 差值图 + 严格 RFC 8259 JSON 清单，支持多模态 AI 代理「看图 + 读数」决策并调用确定性避障算法安全改板（详见 [SKILL.md](SKILL.md)）。
+   - `thermal_emi_report.html`、`transient_report.html` 与 `sweep_report.html` 及全部 CLI/MCP JSON 输出均严格遵循 RFC 8259（`allow_nan=False`，零外部 CDN），支持多物理场热力图、**优化前 / 优化后对比滑块**、联合 ECO 三阶段表、EMI 缝合闭环与 DFM 合规审计面板。
+   - stdio MCP Server 同时兼容 `mcp 1.x` 与 `mcp 2.x`，暴露 **10 个确定性工具**。
 
 ---
 
@@ -102,7 +104,7 @@ pip install -e ".[dev]"
 ### 2. 纯离线一键复现（无需联网、无需 `lceda-pro`）
 
 ```bash
-# 运行全部 52 项离线自动化验收测试（解析校准 + 案例 1/2/3A/3B + HTML 报告 + 联合 ECO + DFM 审计 + 8 工具 stdio MCP 握手）
+# 运行全部 56 项离线自动化验收测试（解析校准 + 案例 1/2/3A/3B + HTML 报告 + 三场全闭环 ECO + PNG 快照 + DFM 审计 + 10 工具 stdio MCP 握手）
 pytest -v
 
 # 案例 1：FR-4 基准板一键闭环求解 + 避障过孔规划（25 颗，与上表及预览图严格一致）+ 交互式 HTML/Markdown 报告
@@ -146,11 +148,21 @@ eprj3-thermo widen fixtures/power_stage_2l/power_stage_2l.eprj3 \
   --config fixtures/power_stage_2l/sim_config_fr4.json \
   --eval-before-after -o out/case1_widen.json
 
-# 过孔 + 走线加宽联合 ECO 闭环 + 可选 IPC-2152/IPC-2221B 电气-热 DFM 合规审计（Opt-in）
+# 磁场 / EMI 避障缝合地孔规划与 Before/After 磁场降幅评估（独立子命令 emi-fix）
+eprj3-thermo emi-fix fixtures/power_stage_2l/power_stage_2l.eprj3 \
+  --config fixtures/power_stage_2l/sim_config_fr4.json \
+  --eval-before-after -o out/case1_emi_fix.json
+
+# 离线导出热/电/磁三张高清 PNG 物理场快照 + 严格 JSON 摘要（供多模态 AI 看图决策）
+eprj3-thermo snapshots fixtures/power_stage_2l/power_stage_2l.eprj3 \
+  --config fixtures/power_stage_2l/sim_config_fr4.json \
+  -o out/case1_snapshots
+
+# 电—热—磁三场全闭环 ECO + 高清 PNG 差值快照 + 可选 IPC-2152/IPC-2221B DFM 审计（Opt-in）
 eprj3-thermo run fixtures/power_stage_2l/power_stage_2l.eprj3 \
   --config fixtures/power_stage_2l/sim_config_fr4.json \
   --threshold 100 --max-vias 25 \
-  --widen-tracks --dfm-audit -o out/case1_joint_dfm
+  --widen-tracks --emi-stitching --export-snapshots --dfm-audit -o out/case1_3field_closed_loop
 ```
 
 生成完成后，直接用浏览器以 `file://` 打开 `out/case1_fr4/thermal_emi_report.html`、`out/case1_sweep/sweep_report.html` 或 `out/case1_transient/transient_report.html`，即可交互查看多物理场热力图、**优化前 / 优化后对比滑块**、四方案选型对比图与瞬态温升曲线。
@@ -200,7 +212,7 @@ eprj3-thermo mcp
 }
 ```
 
-暴露的 **8 个确定性工具**（另见仓库根目录 [SKILL.md](SKILL.md)）：
+暴露的 **10 个确定性工具**（另见仓库根目录 [SKILL.md](SKILL.md) 多模态看图改板协议）：
 1. `parse_board_physics`：离线解析 `.eprj3` / `.epcb2` / `.epro2` 输出解耦契约 `board_physics.json`。
 2. `solve_electro_thermal_emi`：运行 2.5D DC IR-Drop、稳态热场、Biot–Savart 近场磁、EMI 跨分割检查与 DC 瓶颈走线加宽建议（支持 `temp_dependent_cu`、`cu_alpha_per_k`、`nonlinear_convection`、`emissivity`、`auto_heat` 参数），可选输出 HTML/Markdown 报告。
 3. `plan_and_writeback_vias`：执行全层 EDT 避障散热过孔规划（铝基板自动拦截；支持 `hole_diameter_mm` / `via_diameter_mm` / `force` 与 `temp_dependent_cu` / `cu_alpha_per_k` 参数透传），支持可选 `lceda-pro` CLI 独立副本幂等回写（含零孔 ECO 清空）与 Before/After 降温复算。
@@ -209,6 +221,8 @@ eprj3-thermo mcp
 6. `run_transient_thermal`：运行 2.5D 隐式 Backward Euler 瞬态热响应求解（支持 `step` 阶跃与 `pulse` 精确平均占空比 PWM 脉冲，兼容 `nonlinear_convection`），可选输出 `transient_summary.json` 与零 CDN `transient_report.html`。
 7. `plan_trace_widening`：针对超载流瓶颈 `LINE` 走线执行加密采样 + 解析避障加宽规划（自动跳过 `ARC` 并维护同批多线安全间距），支持可选 Before/After 电热量化对比与严格 RFC 8259 JSON 导出。
 8. `writeback_trace_widening`：将规划好的走线加宽安全幂等写回隔离 `.eprj3` 副本（维护 `.eprj3-thermo-tracks.json` 并支持多轮 ECO 删减走线自动还原 `original_width_mm` 与空清单完整回滚）。
+9. `plan_and_writeback_emi_vias`：沿 `>= 50% |B|_max` 磁热环路与跨分割槽规划避障 GND/回流缝合地孔（铝基板自动拦截），量化 Before/After `|B|_max` 降幅并支持经独立 `.eprj3-thermo-emi-vias.json` 清单的 CLI 幂等回写。
+10. `render_multiphysics_snapshots`：纯离线导出热/电/磁高清 PNG 物理场图（`thermal_top.png`、`current_density.png`、`magnetic_b_field.png`）及热点/瓶颈/热环路严格 JSON 摘要，供多模态 AI 代理“看图 + 读数”驱动安全 ECO 迭代。
 
 ---
 
