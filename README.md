@@ -2,7 +2,7 @@
 
 > 面向嘉立创 EDA 专业版（`.eprj3` / `.epro2` / `.epcb2`）的 **2.5D 稀疏矩阵有限体积（FVM）电—热耦合求解 + 准静态近场磁通密度（Biot–Savart）分布 + 多模态物理场高清快照 + 「散热过孔 / 走线加宽 / EMI 缝合地孔」三场全闭环 CLI 幂等回写工具**。
 
-**参赛赛道**：**AI Agent 赛道（Agent / Skill / Workflow）** · `#嘉立创EDA AI生态热身赛`
+**参赛赛道**：**AI Agent 赛道（Agent / Skill / Workflow）** · #嘉立创EDA AI生态热身赛
 
 ![Case 1 多物理场仿真与优化预览](docs/images/case1_multiphysics_preview.png)
 
